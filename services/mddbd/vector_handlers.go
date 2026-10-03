@@ -168,7 +168,7 @@ func (s *Server) loadVectorIndex() {
 	}
 	slog.Info("vector index loaded",
 		"documents", totalLoaded, "collections", len(counts), "elapsed", time.Since(start),
-		"algorithms", "flat, hnsw, ivf, pq")
+		"algorithms", strings.Join(searcherNames(s), ", "))
 	// SRCH-023: checkpoints of collections that are gone, then the writer.
 	s.sweepCheckpoints(counts)
 	s.startCheckpoints()
@@ -334,7 +334,7 @@ func (s *Server) handleVectorSearch(w http.ResponseWriter, r *http.Request) {
 		QuantizedDefault: true, Filtered: filtered, Allowed: allowedIDs, SearchTopK: searchTopK,
 		Dimensions: len(req.QueryVector), LatencyTargetMs: req.LatencyTargetMs})
 	if err != nil {
-		s.writeVectorUnavailable(w, err, "auto, flat, hnsw, ivf, pq, quantized")
+		s.writeVectorUnavailable(w, err, "auto, "+strings.Join(searcherNames(s), ", "))
 		return
 	}
 	searcher, algo := ps.Searcher, ps.Algorithm

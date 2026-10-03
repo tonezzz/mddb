@@ -195,7 +195,7 @@ func (s *Server) respondCrossVector(w http.ResponseWriter, r *http.Request, req 
 	// Select algorithm (SRCH-013: "auto" plans each target).
 	searcher, algo, plan, err := s.crossSearcher(req.SourceCollection, req.Algorithm, searchTopK)
 	if err != nil {
-		s.writeVectorUnavailable(w, err, "auto, flat, hnsw, ivf, pq, quantized")
+		s.writeVectorUnavailable(w, err, "auto, "+strings.Join(searcherNames(s), ", "))
 		return
 	}
 	queryVector, err := s.crossQueryVector(r.Context(), &MCPCrossSearchRequest{SourceCollection: req.SourceCollection,
