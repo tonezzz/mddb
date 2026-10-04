@@ -102,7 +102,14 @@ func (s *Server) swapDatabaseVerified(source string, install func(dst string) er
 	}
 
 	reopen := func() error {
-		db, err := openBolt(s.Path, boltOptionsFor(s.Path))
+		var db *bolt.DB
+		// An unsynced file rebuilds its freelist here by walking every page —
+		// silent for the whole walk without the progress reporting.
+		err := withWalkProgress("reopening database", nil, func() error {
+			var oerr error
+			db, oerr = openBolt(s.Path, boltOptionsFor(s.Path))
+			return oerr
+		})
 		if err != nil {
 			return err
 		}
