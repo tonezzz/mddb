@@ -2,7 +2,7 @@
 # Stage 1: Build
 # Built on the host's platform and cross-compiled for the target, so an arm64
 # image gets an arm64 binary and no QEMU is needed (#410).
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS builder
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4-alpine AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 
@@ -37,7 +37,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -o mddbd .
 
 # Stage 2: Runtime
-FROM alpine:3.24
+FROM docker.io/library/alpine:3.24
 
 # Add ca-certificates for HTTPS and timezone data
 RUN apk --no-cache add ca-certificates tzdata
