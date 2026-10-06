@@ -8,6 +8,8 @@ import (
 
 	"mddb/internal/migrate"
 	"mddb/internal/vector"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 // Manual backup restore (SEC-015 / SEC-016).

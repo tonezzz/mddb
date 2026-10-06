@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"mddb/internal/binlog"
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +30,10 @@ type FollowerState struct {
 	Address        string
 	Connected      bool
 	DisconnectedAt time.Time
+	// LastSentAt is the unix time of the last entry or heartbeat the leader
+	// wrote on this follower's stream. Updated per send — an atomic so the
+	// stream goroutine does not need rs.mu on the hot path.
+	LastSentAt atomic.Int64
 }
 
 // trackFollower records the stream of a follower that starts at fromLSN.
@@ -101,6 +106,7 @@ func (rs *ReplicationServer) followerViews() []FollowerInfoJSON {
 			LagExact:     lag.Exact,
 			LastSeenAt:   fs.LastSeenAt,
 			Connected:    fs.Connected,
+			LastSentAt:   fs.LastSentAt.Load(),
 			Status:       followerStatus(fs.Connected, lag.Ms),
 		})
 	}

@@ -12516,7 +12516,12 @@ type BinlogEntryProto struct {
 	Value      []byte                 `protobuf:"bytes,6,opt,name=value,proto3" json:"value,omitempty"`
 	Checksum   uint32                 `protobuf:"varint,7,opt,name=checksum,proto3" json:"checksum,omitempty"`
 	// Election term the entry was written in (protocol 3; 0 outside a cluster).
-	Term          uint64 `protobuf:"varint,8,opt,name=term,proto3" json:"term,omitempty"`
+	Term uint64 `protobuf:"varint,8,opt,name=term,proto3" json:"term,omitempty"`
+	// heartbeat marks a liveness entry emitted by the leader when the binlog
+	// has been idle for the heartbeat interval. It carries no LSN and is
+	// never applied by the follower — it exists purely to keep the stream
+	// distinguishable from a frozen connection.
+	Heartbeat     bool `protobuf:"varint,9,opt,name=heartbeat,proto3" json:"heartbeat,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -12605,6 +12610,13 @@ func (x *BinlogEntryProto) GetTerm() uint64 {
 		return x.Term
 	}
 	return 0
+}
+
+func (x *BinlogEntryProto) GetHeartbeat() bool {
+	if x != nil {
+		return x.Heartbeat
+	}
+	return false
 }
 
 type ReplicationStatusRequest struct {
@@ -12834,16 +12846,20 @@ func (x *ReplicationStatusResponse) GetHttpAddr() string {
 }
 
 type FollowerInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FollowerId    string                 `protobuf:"bytes,1,opt,name=follower_id,json=followerId,proto3" json:"follower_id,omitempty"`
-	ConfirmedLsn  uint64                 `protobuf:"varint,2,opt,name=confirmed_lsn,json=confirmedLsn,proto3" json:"confirmed_lsn,omitempty"`
-	LastSeenAt    int64                  `protobuf:"varint,3,opt,name=last_seen_at,json=lastSeenAt,proto3" json:"last_seen_at,omitempty"`
-	Address       string                 `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"`
-	LagMs         int64                  `protobuf:"varint,5,opt,name=lag_ms,json=lagMs,proto3" json:"lag_ms,omitempty"` // age of the oldest entry the follower has not confirmed
-	Connected     bool                   `protobuf:"varint,6,opt,name=connected,proto3" json:"connected,omitempty"`      // false: gone, still remembered so its entries are kept
-	LagEntries    uint64                 `protobuf:"varint,7,opt,name=lag_entries,json=lagEntries,proto3" json:"lag_entries,omitempty"`
-	Status        string                 `protobuf:"bytes,8,opt,name=status,proto3" json:"status,omitempty"`                      // healthy, warning, unhealthy, disconnected
-	LagExact      bool                   `protobuf:"varint,9,opt,name=lag_exact,json=lagExact,proto3" json:"lag_exact,omitempty"` // false: lag_ms is a lower bound
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	FollowerId   string                 `protobuf:"bytes,1,opt,name=follower_id,json=followerId,proto3" json:"follower_id,omitempty"`
+	ConfirmedLsn uint64                 `protobuf:"varint,2,opt,name=confirmed_lsn,json=confirmedLsn,proto3" json:"confirmed_lsn,omitempty"`
+	LastSeenAt   int64                  `protobuf:"varint,3,opt,name=last_seen_at,json=lastSeenAt,proto3" json:"last_seen_at,omitempty"`
+	Address      string                 `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"`
+	LagMs        int64                  `protobuf:"varint,5,opt,name=lag_ms,json=lagMs,proto3" json:"lag_ms,omitempty"` // age of the oldest entry the follower has not confirmed
+	Connected    bool                   `protobuf:"varint,6,opt,name=connected,proto3" json:"connected,omitempty"`      // false: gone, still remembered so its entries are kept
+	LagEntries   uint64                 `protobuf:"varint,7,opt,name=lag_entries,json=lagEntries,proto3" json:"lag_entries,omitempty"`
+	Status       string                 `protobuf:"bytes,8,opt,name=status,proto3" json:"status,omitempty"`                      // healthy, warning, unhealthy, disconnected
+	LagExact     bool                   `protobuf:"varint,9,opt,name=lag_exact,json=lagExact,proto3" json:"lag_exact,omitempty"` // false: lag_ms is a lower bound
+	// last_sent_at is the unix timestamp of the last entry or heartbeat the
+	// leader sent on this follower's stream. A frozen-but-connected stream
+	// shows a stale last_sent_at while the follower still appears connected.
+	LastSentAt    int64 `protobuf:"varint,10,opt,name=last_sent_at,json=lastSentAt,proto3" json:"last_sent_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -12939,6 +12955,13 @@ func (x *FollowerInfo) GetLagExact() bool {
 		return x.LagExact
 	}
 	return false
+}
+
+func (x *FollowerInfo) GetLastSentAt() int64 {
+	if x != nil {
+		return x.LastSentAt
+	}
+	return 0
 }
 
 type AcknowledgeLSNRequest struct {
@@ -25981,7 +26004,7 @@ const file_mddb_proto_rawDesc = "" +
 	"\fterm_history\x18\x06 \x03(\v2\x0f.mddb.TermStartR\vtermHistory\"<\n" +
 	"\tTermStart\x12\x12\n" +
 	"\x04term\x18\x01 \x01(\x04R\x04term\x12\x1b\n" +
-	"\tstart_lsn\x18\x02 \x01(\x04R\bstartLsn\"\xcf\x01\n" +
+	"\tstart_lsn\x18\x02 \x01(\x04R\bstartLsn\"\xed\x01\n" +
 	"\x10BinlogEntryProto\x12\x10\n" +
 	"\x03lsn\x18\x01 \x01(\x04R\x03lsn\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\rR\x04type\x12\x1c\n" +
@@ -25991,7 +26014,8 @@ const file_mddb_proto_rawDesc = "" +
 	"\x03key\x18\x05 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x06 \x01(\fR\x05value\x12\x1a\n" +
 	"\bchecksum\x18\a \x01(\rR\bchecksum\x12\x12\n" +
-	"\x04term\x18\b \x01(\x04R\x04term\"\x1a\n" +
+	"\x04term\x18\b \x01(\x04R\x04term\x12\x1c\n" +
+	"\theartbeat\x18\t \x01(\bR\theartbeat\"\x1a\n" +
 	"\x18ReplicationStatusRequest\"\x8f\x05\n" +
 	"\x19ReplicationStatusResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x12\n" +
@@ -26017,7 +26041,7 @@ const file_mddb_proto_rawDesc = "" +
 	"\x04term\x18\x10 \x01(\x04R\x04term\x12\x1b\n" +
 	"\tlast_term\x18\x11 \x01(\x04R\blastTerm\x12\x1b\n" +
 	"\tleader_id\x18\x12 \x01(\tR\bleaderId\x12\x1b\n" +
-	"\thttp_addr\x18\x13 \x01(\tR\bhttpAddr\"\x9b\x02\n" +
+	"\thttp_addr\x18\x13 \x01(\tR\bhttpAddr\"\xbd\x02\n" +
 	"\fFollowerInfo\x12\x1f\n" +
 	"\vfollower_id\x18\x01 \x01(\tR\n" +
 	"followerId\x12#\n" +
@@ -26030,7 +26054,10 @@ const file_mddb_proto_rawDesc = "" +
 	"\vlag_entries\x18\a \x01(\x04R\n" +
 	"lagEntries\x12\x16\n" +
 	"\x06status\x18\b \x01(\tR\x06status\x12\x1b\n" +
-	"\tlag_exact\x18\t \x01(\bR\blagExact\"]\n" +
+	"\tlag_exact\x18\t \x01(\bR\blagExact\x12 \n" +
+	"\flast_sent_at\x18\n" +
+	" \x01(\x03R\n" +
+	"lastSentAt\"]\n" +
 	"\x15AcknowledgeLSNRequest\x12\x1f\n" +
 	"\vfollower_id\x18\x01 \x01(\tR\n" +
 	"followerId\x12#\n" +

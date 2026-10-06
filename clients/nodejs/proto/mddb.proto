@@ -1917,6 +1917,11 @@ message BinlogEntryProto {
   uint32 checksum = 7;
   // Election term the entry was written in (protocol 3; 0 outside a cluster).
   uint64 term = 8;
+  // heartbeat marks a liveness entry emitted by the leader when the binlog
+  // has been idle for the heartbeat interval. It carries no LSN and is
+  // never applied by the follower — it exists purely to keep the stream
+  // distinguishable from a frozen connection.
+  bool heartbeat = 9;
 }
 
 message ReplicationStatusRequest {}
@@ -1955,6 +1960,10 @@ message FollowerInfo {
   uint64 lag_entries = 7;
   string status = 8;       // healthy, warning, unhealthy, disconnected
   bool lag_exact = 9;      // false: lag_ms is a lower bound
+  // last_sent_at is the unix timestamp of the last entry or heartbeat the
+  // leader sent on this follower's stream. A frozen-but-connected stream
+  // shows a stale last_sent_at while the follower still appears connected.
+  int64 last_sent_at = 10;
 }
 
 message AcknowledgeLSNRequest {

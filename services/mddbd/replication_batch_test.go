@@ -46,7 +46,7 @@ func TestAStreamIsAppliedInBatches(t *testing.T) {
 	rc.running.Store(true)
 	in := make(chan received, applyBatchMax+10)
 	ctx := context.Background()
-	receiveEntries(ctx, &sliceReceiver{entries: protoEntries(1, applyBatchMax+5), err: io.EOF}, in)
+	receiveEntries(ctx, rc, &sliceReceiver{entries: protoEntries(1, applyBatchMax+5), err: io.EOF}, in)
 	// What has arrived is taken in one batch, up to the limit.
 	peek := make(chan received, applyBatchMax+10)
 	for range applyBatchMax + 5 {
@@ -102,7 +102,7 @@ func TestStoppingWhileTheStreamWaits(t *testing.T) {
 	// The receiver does not block on a reader that is gone.
 	done := make(chan struct{})
 	go func() {
-		receiveEntries(ctx, &sliceReceiver{entries: protoEntries(1, 2)}, make(chan received))
+		receiveEntries(ctx, rc, &sliceReceiver{entries: protoEntries(1, 2)}, make(chan received))
 		close(done)
 	}()
 	select {

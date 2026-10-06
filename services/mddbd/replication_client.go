@@ -52,16 +52,28 @@ type ReplicationClient struct {
 	// be opened, which costs the copy and nothing else.
 	log atomic.Pointer[binlog.Binlog]
 
-	lastAppliedAt atomic.Int64
-	lagMs         atomic.Int64
-	lagEntries    atomic.Uint64
-	connected     atomic.Bool
-	needSnapshot  atomic.Bool
-	lastError     atomic.Pointer[string]
-	running       atomic.Bool
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
+	// heartbeatTimeout is the per-Recv waitable deadline: once the leader has
+	// sent a heartbeat (proving it is heartbeat-capable), any silence longer
+	// than this fails the stream so loop() reconnects. <= 0 disables the
+	// deadline. ~3x the leader's heartbeat interval by default.
+	heartbeatTimeout time.Duration
+
+	lastAppliedAt    atomic.Int64
+	lastRecvAt       atomic.Int64
+	heartbeatCapable atomic.Bool // the current stream has seen a heartbeat
+	lagMs            atomic.Int64
+	lagEntries       atomic.Uint64
+	connected        atomic.Bool
+	needSnapshot     atomic.Bool
+	lastError        atomic.Pointer[string]
+	running          atomic.Bool
+	stopCh           chan struct{}
+	wg               sync.WaitGroup
 }
+
+// defaultReplicationHeartbeatTimeout is ~3x the leader's
+// replicationHeartbeatInterval (15s).
+const defaultReplicationHeartbeatTimeout = 45 * time.Second
 
 // ReplicationClientConfig holds configuration for the replication client
 type ReplicationClientConfig struct {
@@ -76,6 +88,10 @@ type ReplicationClientConfig struct {
 	Log *binlog.BinlogConfig
 	// Cluster makes this the replication of a cluster node (GO-051).
 	Cluster *clusterRuntime
+	// HeartbeatTimeout overrides the per-Recv deadline. <= 0 falls back to
+	// MDDB_REPLICATION_HEARTBEAT_TIMEOUT, then the 45s default. An explicit
+	// "0" env value disables the deadline entirely (old-leader escape hatch).
+	HeartbeatTimeout time.Duration
 }
 
 // NewReplicationClient creates a new replication client
@@ -89,20 +105,29 @@ func NewReplicationClient(s *Server, cfg ReplicationClientConfig) *ReplicationCl
 	if cfg.MaxLag <= 0 {
 		cfg.MaxLag = 30 * time.Second
 	}
+	if cfg.HeartbeatTimeout <= 0 {
+		cfg.HeartbeatTimeout = defaultReplicationHeartbeatTimeout
+		if v := env("MDDB_REPLICATION_HEARTBEAT_TIMEOUT", ""); v != "" {
+			if d, err := time.ParseDuration(v); err == nil {
+				cfg.HeartbeatTimeout = d
+			}
+		}
+	}
 
 	return &ReplicationClient{
-		server:        s,
-		leaderAddr:    cfg.LeaderAddr,
-		followerID:    cfg.FollowerID,
-		applier:       NewReplicationApplier(s),
-		retryInterval: cfg.RetryInterval,
-		ackInterval:   cfg.AckInterval,
-		maxLag:        cfg.MaxLag,
-		tlsConfig:     cfg.TLS,
-		logConfig:     cfg.Log,
-		cluster:       cfg.Cluster,
-		ackNow:        make(chan struct{}, 1),
-		stopCh:        make(chan struct{}),
+		server:           s,
+		leaderAddr:       cfg.LeaderAddr,
+		followerID:       cfg.FollowerID,
+		applier:          NewReplicationApplier(s),
+		retryInterval:    cfg.RetryInterval,
+		ackInterval:      cfg.AckInterval,
+		maxLag:           cfg.MaxLag,
+		tlsConfig:        cfg.TLS,
+		logConfig:        cfg.Log,
+		cluster:          cfg.Cluster,
+		heartbeatTimeout: cfg.HeartbeatTimeout,
+		ackNow:           make(chan struct{}, 1),
+		stopCh:           make(chan struct{}),
 	}
 }
 
@@ -147,6 +172,34 @@ func (rc *ReplicationClient) LastAppliedAt() int64 {
 // the stream is open, nothing has failed, and the lag is within bounds.
 func (rc *ReplicationClient) IsHealthy() bool {
 	return rc.unhealthyReason() == ""
+}
+
+// LastRecvAt returns the unix timestamp of the last message — entry or
+// heartbeat — received on the current stream. 0 means nothing received since
+// the stream opened.
+func (rc *ReplicationClient) LastRecvAt() int64 {
+	return rc.lastRecvAt.Load()
+}
+
+// HeartbeatCapable reports whether the leader on the current stream has sent
+// at least one heartbeat. The recv deadline only arms on capable leaders —
+// against a pre-heartbeat leader there is no traffic to time out on, so
+// arming unconditionally would just flap the reconnect loop on every idle
+// window.
+func (rc *ReplicationClient) HeartbeatCapable() bool {
+	return rc.heartbeatCapable.Load()
+}
+
+// HeartbeatTimeoutMs returns the configured per-Recv deadline in ms
+// (0 = disabled).
+func (rc *ReplicationClient) HeartbeatTimeoutMs() int64 {
+	return rc.heartbeatTimeout.Milliseconds()
+}
+
+// LastAppliedLSN returns the last binlog LSN applied to the local database —
+// the follower's position in the replication stream.
+func (rc *ReplicationClient) LastAppliedLSN() uint64 {
+	return rc.applier.LastAppliedLSN()
 }
 
 // unhealthyReason says why the follower is not healthy, or "".
@@ -196,6 +249,15 @@ func (rc *ReplicationClient) fillStatus(resp *ReplicationStatusResponse) {
 	resp.LastAppliedAt = rc.lastAppliedAt.Load()
 	resp.LastError = rc.unhealthyReason()
 	resp.Healthy = resp.LastError == ""
+
+	// Stream liveness: a frozen-but-connected stream shows a climbing
+	// last_recv_age_ms past heartbeat_timeout_ms.
+	resp.HeartbeatTimeoutMs = rc.heartbeatTimeout.Milliseconds()
+	if last := rc.lastRecvAt.Load(); last > 0 {
+		resp.LastRecvAt = last
+		resp.LastRecvAgeMs = time.Since(time.Unix(last, 0)).Milliseconds()
+	}
+	resp.HeartbeatCapable = rc.heartbeatCapable.Load()
 }
 
 // loop is the main replication loop with reconnection logic
@@ -332,8 +394,11 @@ func (rc *ReplicationClient) replicate(ctx context.Context) error {
 		return err
 	}
 
+	rc.heartbeatCapable.Store(false)
+	rc.lastRecvAt.Store(0)
+
 	in := make(chan received, applyBatchMax)
-	go receiveEntries(ctx, stream, in)
+	go receiveEntries(ctx, rc, stream, in)
 	return rc.applyStream(ctx, in) // replication_batch.go
 }
 

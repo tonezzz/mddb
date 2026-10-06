@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"mddb/internal/binlog"
@@ -42,12 +43,20 @@ type entryReceiver interface {
 }
 
 // receiveEntries passes the stream's entries to out until it ends or ctx is
-// done; the error that ended it is the last thing sent.
-func receiveEntries(ctx context.Context, stream entryReceiver, out chan<- received) {
+// done; the error that ended it is the last thing sent. Heartbeat markers
+// carry no LSN and are never applied — they update lastRecvAt and mark the
+// leader heartbeat-capable so applyStream's watchdog knows a deadline is
+// meaningful on this stream.
+func receiveEntries(ctx context.Context, rc *ReplicationClient, stream entryReceiver, out chan<- received) {
 	for {
 		e, err := stream.Recv()
 		r := received{err: err}
 		if err == nil {
+			rc.lastRecvAt.Store(time.Now().Unix())
+			if e.Heartbeat {
+				rc.heartbeatCapable.Store(true)
+				continue
+			}
 			r.entry = protoToEntry(e)
 		}
 		select {
@@ -64,10 +73,42 @@ func receiveEntries(ctx context.Context, stream entryReceiver, out chan<- receiv
 // applyStream applies what receiveEntries passes on, a batch at a time,
 // until the stream ends or an entry cannot be applied.
 func (rc *ReplicationClient) applyStream(ctx context.Context, in <-chan received) error {
+	// The heartbeat watchdog: stream.Recv has no per-call deadline, so a
+	// frozen-but-connected stream — TCP alive, leader loop dead — would
+	// block receiveEntries forever while the follower reports
+	// connected/healthy and diverges. Once the leader proves
+	// heartbeat-capable, any silence longer than heartbeatTimeout fails the
+	// stream so loop() reconnects. Against a pre-heartbeat leader no
+	// periodic traffic exists, so the check stays off until a heartbeat
+	// arrives — arming unconditionally would flap on every idle window.
+	var hbCheck *time.Ticker
+	var hbCh <-chan time.Time
+	if rc.heartbeatTimeout > 0 {
+		interval := rc.heartbeatTimeout / 2
+		if interval < 100*time.Millisecond {
+			interval = 100 * time.Millisecond
+		}
+		hbCheck = time.NewTicker(interval)
+		hbCh = hbCheck.C
+		defer hbCheck.Stop()
+	}
 	for {
 		var first received
 		select {
 		case first = <-in:
+		case <-hbCh:
+			if !rc.heartbeatCapable.Load() {
+				continue
+			}
+			last := rc.lastRecvAt.Load()
+			if last > 0 && time.Since(time.Unix(last, 0)) > rc.heartbeatTimeout {
+				slog.Warn("replication heartbeat timeout",
+					"leaderAddr", rc.leaderAddr,
+					"timeout", rc.heartbeatTimeout,
+					"lastRecvAgo", time.Since(time.Unix(last, 0)))
+				return fmt.Errorf("replication heartbeat timeout: no stream traffic for %s", rc.heartbeatTimeout)
+			}
+			continue
 		case <-ctx.Done():
 			return rc.streamEnded(ctx.Err())
 		}

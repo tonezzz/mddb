@@ -46,6 +46,15 @@ type ReplicationStatusResponse struct {
 	Term uint64 `json:"term"`
 	// Cluster is the node's view of its cluster; absent outside one.
 	Cluster *ClusterStatusJSON `json:"cluster,omitempty"`
+	// Follower-side stream liveness (only set when role=follower). A
+	// frozen-but-connected stream is distinguishable here: connected stays
+	// true while last_recv_age_ms climbs past heartbeat_timeout_ms.
+	LastRecvAt         int64 `json:"last_recv_at,omitempty"`
+	LastRecvAgeMs      int64 `json:"last_recv_age_ms,omitempty"`
+	HeartbeatCapable   bool  `json:"heartbeat_capable,omitempty"`
+	HeartbeatTimeoutMs int64 `json:"heartbeat_timeout_ms,omitempty"`
+	// Leader-side heartbeat cadence advertised for stream liveness.
+	HeartbeatIntervalMs int64 `json:"heartbeat_interval_ms,omitempty"`
 }
 
 // ClusterStatusJSON is the election state, the acknowledgement mode and the
@@ -67,7 +76,10 @@ type FollowerInfoJSON struct {
 	LagExact     bool   `json:"lag_exact"`
 	LastSeenAt   int64  `json:"last_seen_at"`
 	Connected    bool   `json:"connected"`
-	Status       string `json:"status"` // healthy, warning, unhealthy, disconnected
+	// LastSentAt is the last entry or heartbeat the leader wrote on this
+	// stream — a stale value on a connected stream means the send loop froze.
+	LastSentAt int64  `json:"last_sent_at,omitempty"`
+	Status     string `json:"status"` // healthy, warning, unhealthy, disconnected
 }
 
 var startTime = time.Now()
@@ -98,6 +110,9 @@ func (s *Server) replicationStatus() ReplicationStatusResponse {
 	}
 	if s.replClient != nil {
 		s.replClient.fillStatus(&resp)
+	if s.ReplicationRole == "leader" {
+		resp.HeartbeatIntervalMs = replicationHeartbeatInterval.Milliseconds()
+	}
 	}
 	if s.cluster != nil {
 		s.cluster.fillStatus(&resp)
@@ -165,6 +180,7 @@ func (r ReplicationStatusResponse) toProto() *proto.ReplicationStatusResponse {
 			LagEntries:   f.LagEntries,
 			Status:       f.Status,
 			LagExact:     f.LagExact,
+			LastSentAt:   f.LastSentAt,
 		})
 	}
 	return out

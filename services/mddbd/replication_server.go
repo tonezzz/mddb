@@ -129,6 +129,13 @@ func errSnapshotRequired(why string) error {
 	return status.Error(codes.FailedPrecondition, why+", snapshot required")
 }
 
+// replicationHeartbeatInterval is how long a binlog stream may go without
+// sending anything before the leader emits a heartbeat entry. A heartbeat
+// carries no LSN and is never applied — it exists so a frozen-but-connected
+// stream (TCP alive, leader loop dead) is distinguishable from an idle one.
+// A var, not a const, so tests can shorten it.
+var replicationHeartbeatInterval = 15 * time.Second
+
 // StreamBinlog streams binlog entries from a given LSN. The stream stays open for continuous tailing.
 func (rs *ReplicationServer) StreamBinlog(req *proto.StreamBinlogRequest, stream proto.MDDBReplication_StreamBinlogServer) error {
 	if err := rs.authorizeReplication(stream.Context()); err != nil {
@@ -170,7 +177,8 @@ func (rs *ReplicationServer) StreamBinlog(req *proto.StreamBinlogRequest, stream
 	ch := bl.Subscribe(subID)
 	defer bl.Unsubscribe(subID)
 
-	tail := &binlogTail{log: bl, stream: stream, sent: req.FromLsn}
+	tail := &binlogTail{log: bl, stream: stream, sent: req.FromLsn, heartbeat: true,
+		lastSent: time.Now(), lastSentAt: &state.LastSentAt}
 	// 1. Historical entries, streamed from the file as they are read.
 	if err := tail.catchUp(); err != nil {
 		return err
@@ -213,6 +221,13 @@ type binlogTail struct {
 	log    *binlog.Binlog
 	stream binlogSink
 	sent   uint64
+	// heartbeat emits liveness markers on an idle stream; only follower
+	// streams set it — a placement export has no follower to keep alive.
+	heartbeat bool
+	// lastSent is when the stream last wrote anything (entry or heartbeat);
+	// lastSentAt, when set, is the follower record's unix timestamp of it.
+	lastSent   time.Time
+	lastSentAt *atomic.Int64
 }
 
 // errStreamGap means the log handed the stream an entry that does not follow
@@ -233,6 +248,10 @@ func (t *binlogTail) send(entry *binlog.BinlogEntry) error {
 		return err
 	}
 	t.sent = entry.LSN
+	t.lastSent = time.Now()
+	if t.lastSentAt != nil {
+		t.lastSentAt.Store(t.lastSent.Unix())
+	}
 	return nil
 }
 
@@ -270,11 +289,37 @@ func (t *binlogTail) follow(ch <-chan *binlog.BinlogEntry) error {
 	idle := time.NewTicker(replicationGapCheck)
 	defer idle.Stop()
 	ctx := t.stream.Context()
+	var heartbeat *time.Ticker
+	var heartbeatCh <-chan time.Time
+	if t.heartbeat {
+		heartbeat = time.NewTicker(replicationHeartbeatInterval)
+		defer heartbeat.Stop()
+		heartbeatCh = heartbeat.C
+	}
 	for {
 		select {
 		case <-idle.C:
 			if err := t.idleCheck(ch); err != nil {
 				return err
+			}
+		case <-heartbeatCh:
+			// Liveness entry on an idle stream. It deliberately carries
+			// lsn=0/type=0/empty bucket: it never touches `sent`, never
+			// reaches the binlog, and a follower running a pre-heartbeat
+			// build fails it in CreateBucketIfNotExists before the LSN
+			// marker write — warn log, no LSN pollution, no snapshot reset.
+			if time.Since(t.lastSent) < replicationHeartbeatInterval {
+				continue
+			}
+			if err := t.stream.Send(&proto.BinlogEntryProto{
+				Heartbeat: true,
+				Timestamp: time.Now().UnixNano(),
+			}); err != nil {
+				return err
+			}
+			t.lastSent = time.Now()
+			if t.lastSentAt != nil {
+				t.lastSentAt.Store(t.lastSent.Unix())
 			}
 		case entry, ok := <-ch:
 			if !ok {
