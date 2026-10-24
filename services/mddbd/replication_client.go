@@ -35,6 +35,7 @@ type ReplicationClient struct {
 	lastAppliedAt atomic.Int64
 	lagMs         atomic.Int64
 	running       atomic.Bool
+	connected     atomic.Bool // a leader stream is established
 	stopCh        chan struct{}
 	wg            sync.WaitGroup
 }
@@ -105,6 +106,27 @@ func (rc *ReplicationClient) LastAppliedAt() int64 {
 	return rc.lastAppliedAt.Load()
 }
 
+// SetStreamStateForTest forces the client's observable stream state so tests
+// can exercise IsHealthy and the status handler without a live leader: whether
+// a leader stream is established, the current lag estimate, when the last
+// entry was applied, and the applied LSN. It writes the same atomics the
+// replication loop maintains, so a call like
+//
+//	rc.SetStreamStateForTest(true, 0, time.Now().Add(-2*time.Hour), 5)
+//
+// models a connected, caught-up follower on an idle leader — the case the
+// follower-health contract must keep healthy.
+func (rc *ReplicationClient) SetStreamStateForTest(connected bool, lagMs int64, lastAppliedAt time.Time, appliedLSN uint64) {
+	rc.connected.Store(connected)
+	rc.lagMs.Store(lagMs)
+	if lastAppliedAt.IsZero() {
+		rc.lastAppliedAt.Store(0)
+	} else {
+		rc.lastAppliedAt.Store(lastAppliedAt.Unix())
+	}
+	rc.applier.SetLastAppliedLSN(appliedLSN)
+}
+
 // IsHealthy returns true if the replication lag is within acceptable bounds
 func (rc *ReplicationClient) IsHealthy() bool {
 	lastApplied := rc.lastAppliedAt.Load()
@@ -156,6 +178,7 @@ func (rc *ReplicationClient) connect() error {
 
 // disconnect closes the gRPC connection
 func (rc *ReplicationClient) disconnect() {
+	rc.connected.Store(false)
 	if rc.conn != nil {
 		_ = rc.conn.Close()
 		rc.conn = nil
@@ -199,6 +222,7 @@ func (rc *ReplicationClient) replicate() error {
 		}
 		return err
 	}
+	rc.connected.Store(true)
 
 	// Start ack goroutine
 	go rc.ackLoop(ctx)
