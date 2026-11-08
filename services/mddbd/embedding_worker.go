@@ -96,6 +96,12 @@ type EmbeddingWorker struct {
 	// observe is told the tenant and queue wait of every job a worker takes
 	// (GO-054: mddb_tenant_queue_wait_seconds). nil = nobody asks.
 	observe func(tenant string, waited time.Duration)
+
+	// breaker pauses embed attempts while the provider looks dead.
+	// Without it a dead upstream turns a full queue into hours of
+	// retries×timeout burn — the 2026-11-08 bge-lessons-shadow storm held
+	// a core at ~90% for 7.5h doing exactly that.
+	breaker *embedBreaker
 }
 
 // jobOutcome is what processing a job came to.
@@ -149,6 +155,7 @@ func NewEmbeddingWorker(provider embedding.Provider, store *vec.VectorStore, ind
 		enqueueWait:  embeddingEnqueueWait(),
 		indexer:      flatIndexer{index},
 		pending:      pending.New(),
+		breaker:      newEmbedBreaker(),
 	}
 }
 
@@ -214,6 +221,108 @@ func (w *EmbeddingWorker) processJob(job EmbeddingJob) jobOutcome {
 	return w.processImage(job) // RAG-010, image_embed.go
 }
 
+// embedBreaker is a provider-outage circuit breaker for the whole
+// embedding queue. Each failed Embed call counts; past the threshold the
+// circuit opens for an exponential cooldown (base, doubling to max).
+// Workers sleep out the cooldown instead of every queued document burning
+// retries×timeout against a dead upstream — the 2026-11-08
+// bge-lessons-shadow storm was 7.5h of exactly that. On expiry the next
+// attempt is a half-open trial: any failure re-opens at doubled backoff,
+// a success fully resets.
+type embedBreaker struct {
+	consecutive atomic.Int64
+	until       atomic.Int64 // unixnano deadline while the circuit is open
+	backoff     atomic.Int64 // current cooldown (ns); >0 means tripped
+	threshold   int64
+	base        time.Duration
+	max         time.Duration
+}
+
+func newEmbedBreaker() *embedBreaker {
+	b := &embedBreaker{
+		threshold: envconf.Int64("MDDB_EMBEDDING_BREAKER_THRESHOLD", 8),
+		base:      embedBreakerDuration("MDDB_EMBEDDING_BREAKER_BASE", 30*time.Second),
+		max:       embedBreakerDuration("MDDB_EMBEDDING_BREAKER_MAX", 10*time.Minute),
+	}
+	if b.base < time.Second {
+		b.base = time.Second
+	}
+	if b.max < b.base {
+		b.max = b.base
+	}
+	return b
+}
+
+func embedBreakerDuration(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(envconf.String(key, def.String()))
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		slog.Warn(key+" is not a positive duration; using the default",
+			"value", raw, "default", def)
+		return def
+	}
+	return d
+}
+
+// deadline is when an open circuit next allows a trial; zero when closed.
+func (b *embedBreaker) deadline() time.Time {
+	return time.Unix(0, b.until.Load())
+}
+
+// fail records one failed Embed call. The first trip needs `threshold`
+// consecutive failures; once tripped, any failure re-opens immediately
+// with doubled backoff until a success resets.
+func (b *embedBreaker) fail() {
+	if b == nil || b.threshold <= 0 {
+		return // breaker disabled
+	}
+	n := b.consecutive.Add(1)
+	tripped := b.backoff.Load() > 0
+	if !tripped && n < b.threshold {
+		return
+	}
+	bo := time.Duration(b.backoff.Load())
+	if bo < b.base {
+		bo = b.base
+	} else {
+		bo *= 2
+	}
+	if bo > b.max {
+		bo = b.max
+	}
+	b.backoff.Store(int64(bo))
+	b.until.Store(time.Now().Add(bo).UnixNano())
+	b.consecutive.Store(0)
+	slog.Warn("embedding provider circuit open — pausing embed attempts",
+		"backoff", bo, "consecutiveFailures", n)
+}
+
+// succeed closes the circuit: counters and backoff reset.
+func (b *embedBreaker) succeed() {
+	if b == nil {
+		return
+	}
+	b.consecutive.Store(0)
+	b.backoff.Store(0)
+}
+
+// waitBreaker sleeps until the circuit deadline, returning false when the
+// worker is stopping so the caller abandons the job instead of sleeping.
+func (w *EmbeddingWorker) waitBreaker(until time.Time) bool {
+	d := time.Until(until)
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-w.stopCh:
+		return false
+	}
+}
+
 // processChunks embeds the document's chunks: processJob without the summary.
 //
 // A document whose content is now empty has no chunks: the vectors of the
@@ -273,6 +382,15 @@ func (w *EmbeddingWorker) processChunks(job EmbeddingJob) jobOutcome {
 			continue
 		}
 
+		// Circuit breaker: while the provider is systematically down the
+		// circuit is open — sleep it out instead of burning retries×30s
+		// timeouts on every queued document (2026-11-08 embed storm).
+		if until := w.breaker.deadline(); until.After(time.Now()) {
+			if !w.waitBreaker(until) {
+				return jobParked // worker stopping; the job stays pending
+			}
+		}
+
 		// GO-043: the budget is asked once, before the document's first
 		// provider call; a document that starts is finished.
 		if !admitted && w.budget != nil {
@@ -292,9 +410,14 @@ func (w *EmbeddingWorker) processChunks(job EmbeddingJob) jobOutcome {
 				w.budget.spend(job.Collection, chunk)
 			}
 			if embedErr == nil {
+				w.breaker.succeed()
 				break
 			}
 			slog.Warn("embedding attempt failed", "attempt", attempt+1, "collection", job.Collection, "docID", job.DocID, "i", i, "err", embedErr)
+			w.breaker.fail()
+			if w.breaker.deadline().After(time.Now()) {
+				break // circuit just opened — stop burning attempts on this chunk
+			}
 			time.Sleep(time.Duration(attempt+1) * embeddingRetryDelay)
 		}
 

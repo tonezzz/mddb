@@ -144,7 +144,11 @@ func (w *EmbeddingWorker) run(job EmbeddingJob) {
 	switch outcome {
 	case jobParked:
 		sp.SetString("mddb.embedding.outcome", "parked")
-		w.park(job, w.budget.nextCheck())
+		recheck := parkOverflowRecheck
+		if w.budget != nil {
+			recheck = w.budget.nextCheck()
+		}
+		w.park(job, recheck)
 	case jobFailed:
 		sp.SetError(errEmbeddingJobFailed)
 		w.pending.Done(job.Collection, job.DocID, true)

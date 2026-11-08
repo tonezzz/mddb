@@ -48,6 +48,7 @@ type imageRefresh struct {
 	index    imageIndexer
 	budget   *embeddingBudget // nil: no budget
 	attempts int              // provider calls before giving up; < 1 means 1
+	breaker  *embedBreaker    // nil: no circuit breaker (reindex path)
 	// exists reports whether the document is still stored; nil assumes it is.
 	exists func() bool
 }
@@ -108,7 +109,13 @@ func (r imageRefresh) embed(ctx context.Context, ie embedding.ImageEmbedder, col
 			r.budget.spendTokens(collection, tokens)
 		}
 		if err == nil {
+			if r.breaker != nil {
+				r.breaker.succeed()
+			}
 			return v, nil
+		}
+		if r.breaker != nil {
+			r.breaker.fail()
 		}
 	}
 	return nil, err
@@ -120,7 +127,7 @@ func (w *EmbeddingWorker) processImage(job EmbeddingJob) jobOutcome {
 	if !job.Image || !ok {
 		return jobDone
 	}
-	r := imageRefresh{provider: w.provider, store: w.vectorStore, index: ix, budget: w.budget, attempts: 3}
+	r := imageRefresh{provider: w.provider, store: w.vectorStore, index: ix, budget: w.budget, attempts: 3, breaker: w.breaker}
 	if checker, ok := w.indexer.(documentChecker); ok {
 		r.exists = func() bool { return checker.DocumentExists(job.Collection, job.DocID) }
 	}
