@@ -29,9 +29,9 @@ var parkOverflowRecheck = time.Second
 
 // QueueStats reports what the queue is holding and what it has lost: the
 // jobs one tenant may queue, the jobs queued over all tenants, the jobs
-// dropped since start, and how long a writer waits for room.
-func (w *EmbeddingWorker) QueueStats() (size, depth int, dropped uint64, wait time.Duration) {
-	return w.queue.PerKey(), w.queue.Len(), w.dropped.Load(), w.enqueueWait
+// dropped and requeued since start, and how long a writer waits for room.
+func (w *EmbeddingWorker) QueueStats() (size, depth int, dropped, retried uint64, wait time.Duration) {
+	return w.queue.PerKey(), w.queue.Len(), w.dropped.Load(), w.retried.Load(), w.enqueueWait
 }
 
 // TenantDepths is the queued jobs per tenant, tenants with none left out.
@@ -96,6 +96,21 @@ func (w *EmbeddingWorker) Enqueue(job EmbeddingJob) bool {
 	return w.park(job, parkOverflowRecheck)
 }
 
+// requeue hands a failed job back to its tenant's queue without waiting —
+// a retried job must never block a worker behind fresh writes, and when the
+// tenant's queue is full the retried job drops first so new documents always
+// win the last slot.
+func (w *EmbeddingWorker) requeue(job EmbeddingJob) bool {
+	if w.queue.TryPush(fairq.TenantOf(job.Collection), job) {
+		w.retried.Add(1)
+		if w.metrics != nil {
+			w.metrics.IncOp("embedding", "retried")
+		}
+		return true
+	}
+	return w.dropJob(job)
+}
+
 // dropJob records an abandoned job and always reports failure.
 func (w *EmbeddingWorker) dropJob(job EmbeddingJob) bool {
 	w.pending.Done(job.Collection, job.DocID, true)
@@ -151,7 +166,22 @@ func (w *EmbeddingWorker) run(job EmbeddingJob) {
 		w.park(job, recheck)
 	case jobFailed:
 		sp.SetError(errEmbeddingJobFailed)
-		w.pending.Done(job.Collection, job.DocID, true)
+		job.Attempts++
+		if job.Attempts < w.maxJobAttempts {
+			slog.Warn("embedding failed, requeueing job",
+				"collection", job.Collection, "docID", job.DocID,
+				"attempts", job.Attempts, "maxAttempts", w.maxJobAttempts)
+			sp.SetString("mddb.embedding.outcome", "retried")
+			w.requeue(job) // stays pending; dropJob inside settles it if refused
+		} else {
+			slog.Error("embedding job dropped after max attempts — document will have no vector until reindexed",
+				"collection", job.Collection, "docID", job.DocID,
+				"attempts", job.Attempts)
+			w.dropJob(job)
+		}
+		if w.metrics != nil {
+			w.metrics.IncOp("embedding", "error")
+		}
 	default:
 		w.pending.Done(job.Collection, job.DocID, false)
 	}

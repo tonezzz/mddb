@@ -39,6 +39,10 @@ type EmbeddingJob struct {
 	// trace is the span of the request that queued the job, so its
 	// ingest.embed span joins that request's trace (OPS-024). Zero = none.
 	trace tracing.SpanContext
+	// Attempts counts processings that ended in a provider error, including
+	// outage recirculations — it bounds a job's total life so a document
+	// the provider always rejects cannot recirculate forever.
+	Attempts int
 }
 
 // EmbeddingWorker processes embedding jobs asynchronously.
@@ -74,6 +78,18 @@ type EmbeddingWorker struct {
 	// collection and per document, so a search can report or wait for them
 	// (GO-042). The channel alone knows only its global length.
 	pending *pending.Tracker
+
+	// retried counts jobs handed back to the queue after a provider error
+	// (2026-11-12: before retry existed, a failed job was abandoned silently
+	// — the doc lost its vector with no trace until a full reindex).
+	retried atomic.Uint64
+
+	// maxJobAttempts bounds a job's total life: every failed processing
+	// requeues it (provider outage included — the document is not at fault
+	// during an outage and must survive it), but past this budget it drops
+	// so a permanently-poisoned document cannot hold the breaker open
+	// forever while hiding behind free recirculation.
+	maxJobAttempts int
 
 	// indexer receives every chunk the worker embeds, and drops the chunks a
 	// shrunken document no longer has. The server sets it to all of its
@@ -144,18 +160,19 @@ func (w *EmbeddingWorker) SetIndexer(ix chunkIndexer) {
 // NewEmbeddingWorker creates a new background embedding worker.
 func NewEmbeddingWorker(provider embedding.Provider, store *vec.VectorStore, index *vec.VectorIndex, bufferSize int) *EmbeddingWorker {
 	return &EmbeddingWorker{
-		provider:     provider,
-		vectorStore:  store,
-		vectorIndex:  index,
-		queue:        fairq.New[EmbeddingJob](bufferSize),
-		parkMax:      max(envconf.Int("MDDB_EMBEDDING_PARK_MAX", 100000), 0),
-		stopCh:       make(chan struct{}),
-		chunkSize:    envconf.Int("MDDB_EMBEDDING_CHUNK_SIZE", 1500),
-		chunkEnabled: envconf.String("MDDB_EMBEDDING_CHUNK_ENABLED", "true") == "true",
-		enqueueWait:  embeddingEnqueueWait(),
-		indexer:      flatIndexer{index},
-		pending:      pending.New(),
-		breaker:      newEmbedBreaker(),
+		provider:       provider,
+		vectorStore:    store,
+		vectorIndex:    index,
+		queue:          fairq.New[EmbeddingJob](bufferSize),
+		parkMax:        max(envconf.Int("MDDB_EMBEDDING_PARK_MAX", 100000), 0),
+		stopCh:         make(chan struct{}),
+		chunkSize:      envconf.Int("MDDB_EMBEDDING_CHUNK_SIZE", 1500),
+		chunkEnabled:   envconf.String("MDDB_EMBEDDING_CHUNK_ENABLED", "true") == "true",
+		enqueueWait:    embeddingEnqueueWait(),
+		indexer:        flatIndexer{index},
+		pending:        pending.New(),
+		breaker:        newEmbedBreaker(),
+		maxJobAttempts: maxEmbeddingJobAttempts(),
 	}
 }
 
@@ -196,6 +213,19 @@ func embeddingEnqueueWait() time.Duration {
 
 // Pending is the worker's in-flight job tracker (GO-042).
 func (w *EmbeddingWorker) Pending() *pending.Tracker { return w.pending }
+
+// maxEmbeddingJobAttempts is how many failed processings a job survives
+// before it is dropped. The default is generous — at the breaker's max
+// 10-minute cooldown it covers roughly an eight-hour provider outage —
+// while still bounded so a permanently rejected document dies instead of
+// recirculating forever and holding the breaker open.
+func maxEmbeddingJobAttempts() int {
+	n := envconf.Int("MDDB_EMBEDDING_JOB_MAX_ATTEMPTS", 50)
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
 
 // processJob embeds one document. It reports jobFailed when the document was
 // left without the vectors it should have: the provider failed or storing

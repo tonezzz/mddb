@@ -54,7 +54,7 @@ func TestFullEmbeddingQueueParksInsteadOfDropping(t *testing.T) {
 	if p := w.ParkedDepths(); p["acme"] != 2 {
 		t.Fatalf("parked = %v", p)
 	}
-	if _, _, dropped, _ := w.QueueStats(); dropped != 0 {
+	if _, _, dropped, _, _ := w.QueueStats(); dropped != 0 {
 		t.Fatalf("dropped = %d", dropped)
 	}
 	w.Start(1)
@@ -83,7 +83,7 @@ func TestParkLimitDropsAndStopDrops(t *testing.T) {
 	if w.Enqueue(EmbeddingJob{Collection: "c", DocID: "late"}) {
 		t.Fatal("a stopped worker took a job")
 	}
-	if _, _, dropped, _ := w.QueueStats(); dropped != 2 {
+	if _, _, dropped, _, _ := w.QueueStats(); dropped != 2 {
 		t.Fatalf("dropped = %d, want 2", dropped)
 	}
 }
