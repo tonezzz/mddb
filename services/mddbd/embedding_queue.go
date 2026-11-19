@@ -84,7 +84,25 @@ func (w *EmbeddingWorker) Enqueue(job EmbeddingJob) bool {
 	// Counted before the send, so a worker that finishes first cannot record
 	// the end of a job the tracker has not seen start.
 	w.pending.Add(job.Collection, job.DocID)
-	if w.queue.Push(fairq.TenantOf(job.Collection), job, w.enqueueWait, w.stopCh) {
+	key := fairq.TenantOf(job.Collection)
+	if w.queue.TryPush(key, job) {
+		return true
+	}
+	// Provider outage: an open breaker means workers are parked until the
+	// cooldown ends, so queue space cannot appear inside enqueueWait — the
+	// wait could only burn the caller's HTTP write timeout (the 2026-11-19
+	// mddb-cms /v1/add stall). The job parks like any other saturating
+	// write: no stall for the caller, no loss while parkMax has room, and
+	// it embeds once the breaker half-opens. Only past parkMax does it drop.
+	if w.breaker.open() {
+		select {
+		case <-w.stopCh:
+			return w.dropJob(job)
+		default:
+			return w.park(job, parkOverflowRecheck)
+		}
+	}
+	if w.queue.Push(key, job, w.enqueueWait, w.stopCh) {
 		return true
 	}
 	select {

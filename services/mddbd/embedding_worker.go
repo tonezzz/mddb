@@ -299,6 +299,17 @@ func (b *embedBreaker) deadline() time.Time {
 	return time.Unix(0, b.until.Load())
 }
 
+// open reports whether the circuit is tripped right now: backoff is set and
+// its cooldown deadline is still in the future. Once the deadline passes the
+// circuit is half-open — workers get a trial — so open() is false again and
+// writers may wait for queue room.
+func (b *embedBreaker) open() bool {
+	if b == nil || b.backoff.Load() == 0 {
+		return false
+	}
+	return time.Now().Before(b.deadline())
+}
+
 // fail records one failed Embed call. The first trip needs `threshold`
 // consecutive failures; once tripped, any failure re-opens immediately
 // with doubled backoff until a success resets.

@@ -184,6 +184,58 @@ func TestEmbeddingWorker_EnqueueFull(t *testing.T) {
 	}
 }
 
+func TestEmbeddingWorker_EnqueueOpenBreakerParksFast(t *testing.T) {
+	_, vs, vi := embWorkerSetup(t)
+	provider := &embWorkerMockProvider{
+		model:  "test-model",
+		dims:   3,
+		vector: []float32{0.1, 0.2, 0.3},
+	}
+
+	// A long queue wait and a tripped breaker: while the provider circuit
+	// is open the queue cannot drain, so Enqueue must not sit out the wait —
+	// that wait is what pushed /v1/add past the HTTP write timeout on
+	// 2026-11-19 (mddb-cms stall).
+	t.Setenv("MDDB_EMBEDDING_QUEUE_WAIT", "30s")
+	t.Setenv("MDDB_EMBEDDING_BREAKER_THRESHOLD", "1")
+	t.Setenv("MDDB_EMBEDDING_BREAKER_BASE", "60s")
+	t.Setenv("MDDB_EMBEDDING_BREAKER_MAX", "60s")
+
+	w := NewEmbeddingWorker(provider, vs, vi, 1)
+	// Don't start workers, so the queue stays full.
+
+	if ok := w.Enqueue(EmbeddingJob{Collection: "c", DocID: "d1", ContentMD: "text1"}); !ok {
+		t.Fatal("first Enqueue should succeed")
+	}
+
+	// One failure past threshold=1 trips the breaker open for 60s.
+	w.breaker.fail()
+	if !w.breaker.open() {
+		t.Fatal("breaker should be open after fail()")
+	}
+
+	start := time.Now()
+	ok := w.Enqueue(EmbeddingJob{Collection: "c", DocID: "d2", ContentMD: "text2"})
+	elapsed := time.Since(start)
+	if !ok {
+		t.Error("Enqueue should accept (park) the job while breaker is open and queue is full")
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("Enqueue waited %v with breaker open; want fast park", elapsed)
+	}
+	// The job is parked, not dropped: it embeds once the breaker half-opens.
+	parked := 0
+	for _, n := range w.ParkedDepths() {
+		parked += n
+	}
+	if parked != 1 {
+		t.Errorf("parked jobs = %d, want 1", parked)
+	}
+	if _, _, dropped, _, _ := w.QueueStats(); dropped != 0 {
+		t.Error("a parked job must not count as dropped")
+	}
+}
+
 func TestEmbeddingWorker_SkipUpToDateEmbedding(t *testing.T) {
 	_, vs, vi := embWorkerSetup(t)
 	provider := &embWorkerMockProvider{
