@@ -110,6 +110,9 @@ func runVerifyChildProcess(path string, openOnly bool) error {
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s: integrity check did not finish within %s (MDDB_VERIFY_TIMEOUT)", filepath.Base(path), verifyTimeout())
+		}
 		return fmt.Errorf("cannot run the integrity check: %w", err)
 	}
 	done := make(chan error, 1)

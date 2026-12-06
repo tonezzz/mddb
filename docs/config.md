@@ -503,6 +503,10 @@ Query parameters on `GET /v1/audit`: `from` / `to` (RFC3339) or `fromNanos` / `t
 | `MDDB_EMBEDDING_QUEUE_SIZE` | `1000` | int | Pending embedding jobs the worker will hold — per tenant since v2.19.8 (collections outside any namespace share one queue), and the workers take one tenant's job after another's. Raise it for large imports; it was hardcoded before |
 | `MDDB_EMBEDDING_QUEUE_WAIT` | `5s` | duration | How long a write waits for room in its tenant's full queue. Since v2.19.8 a job that found no room is **parked** — it stays `pending` in `/v1/indexing-status` and goes back on the queue as soon as there is room — instead of being dropped. `0` parks at once |
 | `MDDB_EMBEDDING_PARK_MAX` | `100000` | int | (v2.19.8+) Jobs the worker keeps parked — waiting for room in the queue or for an embedding budget — over all tenants. Past it a job is dropped as before: stored without its vector, counted in `/v1/vector-stats` `queue.dropped` and `mddb_operations_total{operation="embedding",label="dropped"}`. `0` restores the drop-when-full behaviour of 2.15–2.19.7 |
+| `MDDB_EMBEDDING_BREAKER_THRESHOLD` | `8` | int | (fork) Consecutive provider `Embed` failures that open the embed circuit breaker; `0` disables it |
+| `MDDB_EMBEDDING_BREAKER_BASE` | `30s` | duration | (fork) First breaker cooldown; doubles per re-trip up to `MDDB_EMBEDDING_BREAKER_MAX` |
+| `MDDB_EMBEDDING_BREAKER_MAX` | `10m` | duration | (fork) Longest breaker cooldown between half-open trials |
+| `MDDB_EMBEDDING_JOB_MAX_ATTEMPTS` | `50` | int | (fork) Failed processings a queued embedding job survives via requeue before it drops — roughly an eight-hour provider outage at the breaker's max cooldown |
 | `MDDB_EMBEDDING_CACHE_SIZE` | `1024` | int | Embeddings held in the query cache; `0` disables caching |
 | `MDDB_EMBEDDING_CACHE_TTL` | `3600` | int | Cache entry lifetime in seconds |
 
@@ -757,6 +761,7 @@ When enabled, provides endpoints: `POST /v1/spell-suggest`, `POST /v1/spell-clea
 | `MDDB_REPLICATION_TLS_KEY` | `""` | string | Follower: the client certificate's key (PEM) |
 | `MDDB_REPLICATION_TLS_SERVER_NAME` | `""` | string | Follower: the name the leader's certificate must carry, when it differs from the host in `MDDB_REPLICATION_LEADER_ADDR` |
 | `MDDB_REPLICATION_SECRET` | `""` | string | Shared secret for the snapshot and binlog streams; the same value on the leader and every follower. Without it, auth or mTLS, a leader refuses them ([REPLICATION.md](REPLICATION.md#securing-replication)) |
+| `MDDB_REPLICATION_HEARTBEAT_TIMEOUT` | `45s` | duration | (fork) Follower: fail the binlog stream after this much silence once the leader proves heartbeat-capable, so a frozen-but-connected stream reconnects instead of diverging. `0` disables the deadline (pre-heartbeat leaders) |
 | `MDDB_CLUSTER_PEERS` | `""` | string | Every node of a cluster, this one included: `id=host:grpcport,…`. Turns on leader election; `MDDB_REPLICATION_ROLE` then only bootstraps (`leader`) ([CLUSTER.md](CLUSTER.md), v2.19.8+) |
 | `MDDB_CLUSTER_ADVERTISE_HTTP` | `""` | string | This node's HTTP base URL, sent to clients whose write reached a node that does not lead (v2.19.8+) |
 | `MDDB_CLUSTER_AUTO_FAILOVER` | `true` | bool | Nodes stand for election on their own; forced off below three nodes, where a leader is made by promotion (v2.19.8+) |
@@ -780,6 +785,7 @@ When enabled, provides endpoints: `POST /v1/spell-suggest`, `POST /v1/spell-clea
 | `MDDB_PREWARM` | `auto` | string | When the open has to walk the file: `auto` reads the file sequentially into the page cache first if it fits in half the available memory (cgroup limit included), `on` always, `off` never |
 | `MDDB_BACKUP_VERIFY` | `true` | bool | Check every backup with bbolt's full integrity check before keeping it |
 | `MDDB_VERIFY_TIMEOUT` | `1h` | duration | Longest an integrity check (backup, restore, follower snapshot) may run |
+| `MDDB_INTERNAL_VERIFY_OPEN_ONLY` | `""` | bool | (fork, internal) Set by the verify child when checking a trusted snapshot: proves the file opens (freelist walk included) and skips the O(every-page) `tx.Check` invariant walk |
 
 ---
 

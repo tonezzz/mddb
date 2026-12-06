@@ -163,8 +163,11 @@ func TestGraphQLVectorSearch_ErrorsMatchREST(t *testing.T) {
 		want, _ := body(t, rec.Body.Bytes())["error"].(string)
 		if name == "bad algorithm" {
 			// REST's HTTP writer alone appends ", available: …"; GraphQL, MCP
-			// and gRPC return the planner's message itself.
-			want = strings.TrimSuffix(want, ", available: auto, flat, hnsw, ivf, pq, quantized")
+			// and gRPC return the planner's message itself. The enabled set
+			// varies (MDDB_VECTOR_ALGORITHMS), so cut at the marker.
+			if i := strings.Index(want, ", available: "); i >= 0 {
+				want = want[:i]
+			}
 		}
 		if rec.Code < 400 || want != out.Errors[0].Message {
 			t.Fatalf("%s: graphql %q, rest %d %q", name, out.Errors[0].Message, rec.Code, want)
