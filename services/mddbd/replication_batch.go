@@ -53,7 +53,13 @@ func receiveEntries(ctx context.Context, rc *ReplicationClient, stream entryRece
 		r := received{err: err}
 		if err == nil {
 			rc.lastRecvAt.Store(time.Now().Unix())
-			if e.Heartbeat {
+			// Heartbeat markers carry no LSN and are never applied. The
+			// 2.18.10-merge leader predates the heartbeat field number and
+			// sends the same marker with that wire field — which this
+			// proto gives to `term` — so during a followers-first rollout
+			// the marker arrives as lsn=0 with an empty bucket. Match the
+			// shape too: no real entry has LSN 0 or an empty bucket.
+			if e.Heartbeat || (e.Lsn == 0 && e.BucketName == "") {
 				rc.heartbeatCapable.Store(true)
 				continue
 			}

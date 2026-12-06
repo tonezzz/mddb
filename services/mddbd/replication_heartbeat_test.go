@@ -115,6 +115,46 @@ func TestSilentStreamTriggersHeartbeatReconnect(t *testing.T) {
 	}
 }
 
+// A 2.18.10-merge leader sends its heartbeat marker on the wire field this
+// proto assigns to `term` — it decodes as lsn=0, empty bucket, heartbeat
+// unset. The follower must still treat it as a heartbeat, not an entry.
+func TestLegacyHeartbeatWireShapeIsSkipped(t *testing.T) {
+	rc := newHeartbeatTestClient(t, time.Hour)
+	stream := &silentBinlogStream{ch: make(chan *proto.BinlogEntryProto, 4)}
+	rc.client = &fakeReplicationClient{stream: stream}
+
+	// Exactly what the old leader emits: the heartbeat bool sat on field 8,
+	// which now decodes as term=1.
+	stream.ch <- &proto.BinlogEntryProto{Term: 1, Timestamp: time.Now().UnixNano()}
+	stream.ch <- &proto.BinlogEntryProto{
+		Lsn: 1, Type: uint32(binlog.BinlogPut), BucketName: "custom",
+		Key: []byte("k"), Value: []byte("v"),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- rc.replicate(ctx) }()
+
+	deadline := time.After(5 * time.Second)
+	for rc.LastAppliedLSN() != 1 {
+		select {
+		case <-deadline:
+			t.Fatalf("real entry never applied; last LSN %d", rc.LastAppliedLSN())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if !rc.HeartbeatCapable() {
+		t.Fatal("legacy heartbeat shape did not mark the leader heartbeat-capable")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replicate did not return after cancel")
+	}
+}
+
 // A silent stream on a leader that never sent a heartbeat (pre-heartbeat
 // build) must NOT time out — otherwise every idle window flaps the
 // reconnect loop.
