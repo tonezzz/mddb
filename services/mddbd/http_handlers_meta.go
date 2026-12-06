@@ -46,9 +46,16 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check which optional fields are present
+	// Check which optional fields are present — "content_md" is accepted
+	// as an alias for "contentMd" (MEM-1904); canonical spelling wins
+	// when both are sent.
 	_, hasMeta := raw["meta"]
-	_, hasContent := raw["contentMd"]
+	contentRaw, hasContent := raw["contentMd"]
+	if snakeRaw, ok := raw["content_md"]; ok {
+		if !hasContent {
+			contentRaw, hasContent = snakeRaw, true
+		}
+	}
 	_, hasTTL := raw["ttl"]
 
 	if !hasMeta && !hasContent && !hasTTL {
@@ -63,7 +70,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	var newContent string
 	if hasContent {
-		_ = json.Unmarshal(raw["contentMd"], &newContent)
+		_ = json.Unmarshal(contentRaw, &newContent)
 	}
 	var newTTL int64
 	if hasTTL {
