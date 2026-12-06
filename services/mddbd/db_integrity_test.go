@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -282,6 +283,30 @@ func TestAFileThatIsNotADatabaseFailsTheCheck(t *testing.T) {
 	}
 	if code := runVerifyChild(filepath.Join(t.TempDir(), "missing.db")); code != 1 {
 		t.Errorf("checking a missing file exited %d, want 1", code)
+	}
+}
+
+
+func TestVerifyProgressReadsProc(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc is Linux-only")
+	}
+	if got := verifyProgress(os.Getpid(), 1024*1024); !strings.Contains(got, "cpu=") {
+		t.Errorf("expected cpu figure for a live pid, got %q", got)
+	}
+	if got := verifyProgress(-1, 1024*1024); got != "" {
+		t.Errorf("a bogus pid should give no figures, got %q", got)
+	}
+}
+
+func TestWithWalkProgressRunsAndReports(t *testing.T) {
+	ran := false
+	if err := withWalkProgress("test walk", nil, func() error { ran = true; return nil }); err != nil || !ran {
+		t.Errorf("withWalkProgress err=%v ran=%v", err, ran)
+	}
+	want := fmt.Errorf("walk failed")
+	if err := withWalkProgress("test walk", nil, func() error { return want }); err != want {
+		t.Errorf("withWalkProgress should return fn's error, got %v", err)
 	}
 }
 
