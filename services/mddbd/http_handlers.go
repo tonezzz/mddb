@@ -20,13 +20,23 @@ import (
 // --- handlers
 
 func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		bad(w, err)
+		return
+	}
 	var req AddRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		bad(w, err)
 		return
 	}
 	if req.Collection == "" || req.Key == "" || req.Lang == "" {
 		bad(w, errors.New("missing fields"))
+		return
+	}
+	raw, err := decodeJSONMap(body)
+	if err != nil {
+		bad(w, err)
 		return
 	}
 
@@ -36,6 +46,14 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
 			return
 		}
+	}
+
+	// MEM-1904: accept "content_md" as an alias for "contentMd"; a payload
+	// naming neither used to store an empty document with HTTP 200. Runs
+	// after auth so forbidden callers still get 403, not a validation 400.
+	if !decodeContentAlias(raw, &req.ContentMD) {
+		bad(w, missingContentErr("add"))
+		return
 	}
 
 	if err := s.SchemaManager.Validate(req.Collection, req.Meta); err != nil {

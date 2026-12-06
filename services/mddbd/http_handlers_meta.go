@@ -57,6 +57,10 @@ func updateRequest(raw map[string]json.RawMessage) (collection, key, lang string
 	var ttl int64
 	patch.HasMeta = rawField(raw, "meta", &patch.Meta)
 	hasContent := rawField(raw, "contentMd", &content)
+	if !hasContent {
+		// MEM-1904: "content_md" is accepted as an alias; canonical wins.
+		hasContent = rawField(raw, "content_md", &content)
+	}
 	hasTTL := rawField(raw, "ttl", &ttl)
 	if !patch.HasMeta && !hasContent && !hasTTL {
 		return "", "", "", DocPatch{}, errors.New("no fields to update")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -57,8 +58,13 @@ func (s *Server) handleAddBatch(w http.ResponseWriter, r *http.Request) {
 	// slow disk, and is not cancelled by it; only the answer was lost (#315).
 	liftWriteDeadline(w, r)
 
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		bad(w, err)
+		return
+	}
 	var req AddBatchHTTPRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		bad(w, err)
 		return
 	}
@@ -69,6 +75,26 @@ func (s *Server) handleAddBatch(w http.ResponseWriter, r *http.Request) {
 	if len(req.Documents) == 0 {
 		ok(w, AddBatchHTTPResponse{})
 		return
+	}
+
+	// MEM-1904: accept "content_md" per document; a member naming neither
+	// contentMd nor content_md used to store an empty document silently.
+	var rawReq struct {
+		Documents []map[string]json.RawMessage `json:"documents"`
+	}
+	if err := json.Unmarshal(body, &rawReq); err != nil {
+		bad(w, err)
+		return
+	}
+	for i := range req.Documents {
+		if i >= len(rawReq.Documents) || rawReq.Documents[i] == nil {
+			bad(w, fmt.Errorf("document %d: invalid document object", i))
+			return
+		}
+		if !decodeContentAlias(rawReq.Documents[i], &req.Documents[i].ContentMD) {
+			bad(w, missingContentErr(fmt.Sprintf("add-batch document %d key=%q", i, req.Documents[i].Key)))
+			return
+		}
 	}
 
 	// Convert to proto BatchDocument

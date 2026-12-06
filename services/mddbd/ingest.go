@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -134,8 +135,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		bad(w, err)
+		return
+	}
 	var req IngestRequestHTTP
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		bad(w, err)
 		return
 	}
@@ -146,6 +152,29 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if len(req.Documents) == 0 {
 		ok(w, IngestResponseHTTP{Collection: req.Collection})
 		return
+	}
+
+	// MEM-1904: accept "content_md" per document; a member naming no content
+	// field at all (contentMd/content_md/contentBase64) used to ingest an
+	// empty document silently.
+	var rawReq struct {
+		Documents []map[string]json.RawMessage `json:"documents"`
+	}
+	if err := json.Unmarshal(body, &rawReq); err != nil {
+		bad(w, err)
+		return
+	}
+	for i := range req.Documents {
+		if i >= len(rawReq.Documents) || rawReq.Documents[i] == nil {
+			bad(w, fmt.Errorf("document %d: invalid document object", i))
+			return
+		}
+		raw := rawReq.Documents[i]
+		_, hasFile := raw["contentBase64"]
+		if !decodeContentAlias(raw, &req.Documents[i].ContentMD) && !hasFile {
+			bad(w, missingContentErr(fmt.Sprintf("ingest document %d key=%q — or send contentBase64 with format", i, req.Documents[i].Key)))
+			return
+		}
 	}
 
 	resp, err := s.ingestDocuments(r.Context(), req.Collection, req.Documents, req.Options)
