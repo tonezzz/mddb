@@ -29,6 +29,7 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -151,6 +152,11 @@ type Server struct {
 	replClient      *ReplicationClient // Follower-side replication client
 	// Readiness
 	Ready bool // Set to true after full initialization; health check returns "warming_up" until then
+	// vectorLoad* feed /ready's vectorIndex.progress while loadVectorIndex
+	// runs. They are reset at the top of each load pass so a reload (backup
+	// restore, vector-reindex) reports its own progress rather than 100%.
+	vectorLoadTotal  atomic.Int64
+	vectorLoadLoaded atomic.Int64
 	// statsCache memoizes the O(total keys) bucket walk behind /v1/stats
 	// (stats_cache.go): a single bbolt read tx scanned every docs/rev/idxmeta
 	// key per request, which on multi-GB databases took >60s under load and
@@ -326,6 +332,8 @@ func main() {
 		earlyMux := http.NewServeMux()
 		earlyMux.HandleFunc("/health", s.handleHealth)
 		earlyMux.HandleFunc("/v1/health", s.handleHealth)
+		earlyMux.HandleFunc("/ready", s.handleReady)
+		earlyMux.HandleFunc("/v1/ready", s.handleReady)
 		earlyServer = &http.Server{
 			Addr:              srvCfg.HTTP.Addr,
 			Handler:           earlyMux,

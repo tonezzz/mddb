@@ -558,6 +558,70 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleReady reports whether the server can take traffic: initialization
+// finished, the vector index completed its startup load, and — on a follower —
+// no snapshot download/apply is in flight. /health stays liveness-only; this
+// is the endpoint an orchestrator or load balancer should gate on.
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	phase := ""
+	switch {
+	case !s.Ready:
+		phase = "init"
+	case !s.vectorIndexReady():
+		phase = "vector_index"
+	case s.replClient != nil && s.replClient.SnapshotInProgress():
+		phase = "replication_snapshot"
+	}
+	if phase == "" {
+		ok(w, map[string]string{"status": "ready"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	body := map[string]any{
+		"status": "warming_up",
+		"phase":  phase,
+		"vectorIndex": map[string]any{
+			"ready":    s.vectorIndexReady(),
+			"progress": s.vectorLoadProgress(),
+		},
+	}
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		slog.Debug("writing the ready response failed", "err", err)
+	}
+}
+
+// vectorIndexReady reports whether the startup vector load has finished. The
+// flat index and every algorithm searcher are marked ready together at the end
+// of loadVectorIndex, so checking them all catches a partially-loaded pass.
+func (s *Server) vectorIndexReady() bool {
+	if s.VectorIndex == nil {
+		return true
+	}
+	if !s.VectorIndex.IsReady() {
+		return false
+	}
+	for _, searcher := range s.VectorSearchers {
+		if searcher != nil && !searcher.IsReady() {
+			return false
+		}
+	}
+	return true
+}
+
+// vectorLoadProgress reports startup vector-load progress as a 0..1 fraction,
+// or nil when the total is not yet known — /ready surfaces it verbatim so a
+// null reads as "unknown", not 0%.
+func (s *Server) vectorLoadProgress() *float64 {
+	total := s.vectorLoadTotal.Load()
+	if total <= 0 {
+		return nil
+	}
+	p := float64(s.vectorLoadLoaded.Load()) / float64(total)
+	return &p
+}
+
 // mcpSessionCounts reports open sessions per MCP transport, or nil when MCP is
 // disabled — an absent field says "not running" where a zero would say "idle".
 func (s *Server) mcpSessionCounts() map[string]int {

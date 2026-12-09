@@ -85,6 +85,12 @@ type VectorReindexRequestHTTP struct {
 func (s *Server) loadVectorIndex() {
 	start := time.Now()
 
+	// /ready reports progress while this runs; reset so a reload (backup
+	// restore, vector-reindex) starts the gauge over rather than inheriting
+	// the previous pass's 100%.
+	s.vectorLoadTotal.Store(0)
+	s.vectorLoadLoaded.Store(0)
+
 	// Get all collections with vectors
 	counts, err := s.VectorStore.CountByCollection()
 	if err != nil {
@@ -97,6 +103,11 @@ func (s *Server) loadVectorIndex() {
 	}
 
 	totalLoaded := 0
+	expected := 0
+	for _, count := range counts {
+		expected += count
+	}
+	s.vectorLoadTotal.Store(int64(expected))
 	for collection, count := range counts {
 		records, err := s.VectorStore.LoadCollection(collection)
 		if err != nil {
@@ -142,6 +153,7 @@ func (s *Server) loadVectorIndex() {
 		}
 
 		totalLoaded += count
+		s.vectorLoadLoaded.Store(int64(totalLoaded))
 	}
 
 	// Mark all searchers as ready
