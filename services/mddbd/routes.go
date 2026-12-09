@@ -18,6 +18,8 @@ import (
 func (s *Server) registerRoutes(mux *http.ServeMux, authEnabled bool) {
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/v1/health", s.handleHealth)
+	mux.HandleFunc("/ready", s.handleReady)
+	mux.HandleFunc("/v1/ready", s.handleReady)
 	mux.HandleFunc("/v1/compliance-status", s.handleComplianceStatus)
 	mux.HandleFunc("/v1/add", s.guardWrite(s.handleAdd))
 	mux.HandleFunc("/v1/add-batch", s.guardWrite(s.handleAddBatch))

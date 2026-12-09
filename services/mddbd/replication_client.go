@@ -32,11 +32,12 @@ type ReplicationClient struct {
 	conn   *grpc.ClientConn
 	client proto.MDDBReplicationClient
 
-	lastAppliedAt atomic.Int64
-	lagMs         atomic.Int64
-	running       atomic.Bool
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
+	lastAppliedAt      atomic.Int64
+	lagMs              atomic.Int64
+	running            atomic.Bool
+	snapshotInProgress atomic.Bool
+	stopCh             chan struct{}
+	wg                 sync.WaitGroup
 }
 
 // ReplicationClientConfig holds configuration for the replication client
@@ -103,6 +104,13 @@ func (rc *ReplicationClient) LagMs() int64 {
 // LastAppliedAt returns the unix timestamp of the last applied entry
 func (rc *ReplicationClient) LastAppliedAt() int64 {
 	return rc.lastAppliedAt.Load()
+}
+
+// SnapshotInProgress reports whether a full snapshot download/apply is in
+// flight. /ready answers 503 while it is: the database handle is being swapped
+// underneath live readers, so the node is not safe to send traffic to.
+func (rc *ReplicationClient) SnapshotInProgress() bool {
+	return rc.snapshotInProgress.Load()
 }
 
 // IsHealthy returns true if the replication lag is within acceptable bounds
@@ -236,6 +244,9 @@ func (rc *ReplicationClient) replicate() error {
 
 // requestSnapshot downloads a full database snapshot from the leader
 func (rc *ReplicationClient) requestSnapshot(ctx context.Context) error {
+	rc.snapshotInProgress.Store(true)
+	defer rc.snapshotInProgress.Store(false)
+
 	ctx = withReplicationSecret(ctx)
 	stream, err := rc.client.RequestSnapshot(ctx, &proto.SnapshotRequest{
 		FollowerId: rc.followerID,

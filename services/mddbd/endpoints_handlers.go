@@ -245,6 +245,7 @@ func (s *Server) handleEndpoints(w http.ResponseWriter, r *http.Request) {
 func (s *Server) httpEndpointCatalogue(authEnabled bool) []HTTPEndpoint {
 	endpoints := []HTTPEndpoint{
 		{Method: "GET/POST", Path: "/v1/health", Description: "Server health check", RequiresAuth: false},
+		{Method: "GET", Path: "/v1/ready", Description: "Readiness check (503 while warming up)", RequiresAuth: false},
 		{Method: "GET", Path: "/v1/stats", Description: "Database statistics", RequiresAuth: authEnabled},
 		{Method: "GET", Path: "/metrics", Description: "Prometheus metrics", RequiresAuth: false},
 
