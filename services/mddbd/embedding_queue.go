@@ -185,17 +185,25 @@ func (w *EmbeddingWorker) run(job EmbeddingJob) {
 	case jobFailed:
 		sp.SetError(errEmbeddingJobFailed)
 		job.Attempts++
-		if job.Attempts < w.maxJobAttempts {
+		switch {
+		case job.Attempts >= w.maxJobAttempts:
+			slog.Error("embedding job dropped after max attempts — document will have no vector until reindexed",
+				"collection", job.Collection, "docID", job.DocID,
+				"attempts", job.Attempts)
+			w.dropJob(job)
+		case w.breaker.open():
+			// Provider outage: while the circuit is open the job parks
+			// until the half-open deadline instead of requeueing into
+			// workers that can only fail again — the requeue churn was
+			// half the 2026-12-18 embed-storm CPU (MEM-1708).
+			sp.SetString("mddb.embedding.outcome", "parked")
+			w.park(job, time.Until(w.breaker.deadline()))
+		default:
 			slog.Warn("embedding failed, requeueing job",
 				"collection", job.Collection, "docID", job.DocID,
 				"attempts", job.Attempts, "maxAttempts", w.maxJobAttempts)
 			sp.SetString("mddb.embedding.outcome", "retried")
 			w.requeue(job) // stays pending; dropJob inside settles it if refused
-		} else {
-			slog.Error("embedding job dropped after max attempts — document will have no vector until reindexed",
-				"collection", job.Collection, "docID", job.DocID,
-				"attempts", job.Attempts)
-			w.dropJob(job)
 		}
 		if w.metrics != nil {
 			w.metrics.IncOp("embedding", "error")

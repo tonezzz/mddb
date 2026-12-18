@@ -208,7 +208,8 @@ func (s *Server) firePostBatchHooks(collection string, processed []*ProcessedDoc
 		}
 
 		// Embedding
-		if !opts.SkipEmbeddings && s.EmbeddingWorker != nil {
+		if !opts.SkipEmbeddings && s.EmbeddingWorker != nil &&
+			!embeddingSkipped(collection) {
 			job := s.embeddingJob(collection, &p.Doc) // RAG-009, RAG-010
 			job.DocID, job.trace = p.DocID, opts.Trace
 			if !s.EmbeddingWorker.Enqueue(job) {

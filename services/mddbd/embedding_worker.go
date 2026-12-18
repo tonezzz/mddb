@@ -214,6 +214,32 @@ func embeddingEnqueueWait() time.Duration {
 // Pending is the worker's in-flight job tracker (GO-042).
 func (w *EmbeddingWorker) Pending() *pending.Tracker { return w.pending }
 
+// embeddingSkipped reports whether a collection is configured to skip
+// embedding entirely (MDDB_EMBEDDING_SKIP_COLLECTIONS): a comma-separated
+// list of collection names, a trailing '*' matching by prefix. Telemetry
+// collections such as job-runs write far more documents than semantic
+// search over them is worth — during the 2026-12-18 provider outage their
+// failed embeds dominated the retry queue for hours. Skipped documents
+// keep full-text search; they simply get no vectors unless reindexed.
+func embeddingSkipped(collection string) bool {
+	for _, name := range strings.Split(
+		envconf.String("MDDB_EMBEDDING_SKIP_COLLECTIONS", ""), ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if strings.HasSuffix(name, "*") {
+			if strings.HasPrefix(collection,
+				strings.TrimSuffix(name, "*")) {
+				return true
+			}
+		} else if name == collection {
+			return true
+		}
+	}
+	return false
+}
+
 // maxEmbeddingJobAttempts is how many failed processings a job survives
 // before it is dropped. The default is generous — at the breaker's max
 // 10-minute cooldown it covers roughly an eight-hour provider outage —
