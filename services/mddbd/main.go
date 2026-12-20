@@ -166,6 +166,7 @@ type Server struct {
 	mcpAuth         *MCPAPIKeyMiddleware      // MCP API key middleware (for cache invalidation)
 	mcpOAuth        atomic.Pointer[mcpOAuth]  // #440: the MCP OAuth server once the listener runs it; nil when OAuth is off
 	freelistLoad    *backgroundFreelist       // #333: set while writes wait for the freelist
+	writeAdmission  *writeAdmission           // MEM-2768: bounds in-flight write txs; nil = ungated
 	collMu          sync.Mutex                // #336: guards collFiles
 	collFiles       *collectionFiles          // #336: per-collection files, nil in the single-file layout
 	vectorLoad      vectorLoadRef             // #346: the vector index load in progress
@@ -581,7 +582,8 @@ func newServer(srvCfg ServerConfig, db *bolt.DB, persistence PersistenceStatus, 
 		ZeroCopy:      NewZeroCopyManager(),               // Zero-copy I/O
 		SIMD:          vector.NewSIMDProcessor(),          // Vectorized operations
 		// Extreme mode = HTTP/3 enabled (legacy MDDB_EXTREME mapped in config)
-		UseExtreme: srvCfg.HTTP3.Enabled,
+		UseExtreme:     srvCfg.HTTP3.Enabled,
+		writeAdmission: newWriteAdmission(), // MEM-2768
 	}
 	s.IndexQueue.SetStore(serverIndexStore{s: s})         // wire persistence (server now ready)
 	s.IndexQueue.SetObserver(s.queueObserver(queueIndex)) // GO-054

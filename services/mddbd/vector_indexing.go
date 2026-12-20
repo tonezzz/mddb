@@ -113,6 +113,7 @@ func (s *Server) startEmbeddingWorker(provider embedding.Provider) {
 	// GO-042: tell listeners when a collection's embeddings have caught up,
 	// so a client can wait for an event instead of polling the status.
 	s.EmbeddingWorker.Pending().OnDrained(s.announceIndexed)
+	s.EmbeddingWorker.SetSpillPath(spillPath(s.Path)) // MEM-2768
 	s.EmbeddingWorker.Start(2)
 }
 

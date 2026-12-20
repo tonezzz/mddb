@@ -28,7 +28,7 @@ func (s *Server) DBView(fn func(*bolt.Tx) error) error {
 func (s *Server) DBUpdate(fn func(*bolt.Tx) error) error {
 	s.restoreMu.RLock()
 	defer s.restoreMu.RUnlock()
-	return s.DB.Update(fn)
+	return s.admittedWrite(func() error { return s.DB.Update(fn) })
 }
 
 // withRestoreLock executes swap while holding the exclusive restore lock. It is

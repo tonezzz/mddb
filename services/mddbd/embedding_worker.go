@@ -109,6 +109,12 @@ type EmbeddingWorker struct {
 	parkDue   time.Time // when parkTimer fires
 	parkMax   int       // MDDB_EMBEDDING_PARK_MAX: past it a job is dropped
 
+	// spill persists parked jobs to disk (MEM-2768): without it a restart
+	// — graceful or crashed — kept the documents but dropped every embed
+	// still waiting, which is exactly the loss the 2026-12-19 wedge
+	// windows produced. nil = spilling disabled.
+	spill *embedSpill
+
 	// observe is told the tenant and queue wait of every job a worker takes
 	// (GO-054: mddb_tenant_queue_wait_seconds). nil = nobody asks.
 	observe func(tenant string, waited time.Duration)

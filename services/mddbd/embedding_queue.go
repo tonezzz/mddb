@@ -53,6 +53,46 @@ func (w *EmbeddingWorker) ParkedDepths() map[string]int {
 // worker takes. Set it before Start.
 func (w *EmbeddingWorker) SetObserver(fn func(tenant string, waited time.Duration)) { w.observe = fn }
 
+// SetSpillPath enables the durable parked-job spill (MEM-2768) and reloads
+// whatever a previous run left behind. Call before Start. An empty path or
+// an unopenable file leaves spilling disabled — parking still works, it
+// just is not durable.
+func (w *EmbeddingWorker) SetSpillPath(path string) {
+	if path == "" {
+		return
+	}
+	sp, err := openEmbedSpill(path)
+	if err != nil {
+		slog.Warn("embed spill: cannot open; parked jobs will not survive restart",
+			"path", path, "err", err)
+		return
+	}
+	w.spill = sp
+	jobs, bad := sp.load()
+	if bad > 0 {
+		slog.Warn("embed spill: skipped corrupt lines on load", "count", bad, "path", path)
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	if len(jobs) > w.parkMax {
+		slog.Warn("embed spill: more parked jobs than parkMax; keeping the oldest",
+			"loaded", len(jobs), "parkMax", w.parkMax, "path", path)
+		jobs = jobs[:w.parkMax]
+	}
+	w.parkMu.Lock()
+	w.parked = append(w.parked, jobs...)
+	w.scheduleLocked(parkOverflowRecheck)
+	w.parkMu.Unlock()
+	// The tracker starts empty on boot; without Add the reloaded jobs
+	// would run to completion invisibly to /v1/indexing-status.
+	for _, job := range jobs {
+		w.pending.Add(job.Collection, job.DocID)
+	}
+	slog.Info("embed spill: reloaded parked jobs from disk",
+		"count", len(jobs), "path", path)
+}
+
 // Start begins processing embedding jobs in the background.
 func (w *EmbeddingWorker) Start(workers int) {
 	for i := 0; i < workers; i++ {
@@ -224,6 +264,7 @@ func (w *EmbeddingWorker) park(job EmbeddingJob, recheck time.Duration) bool {
 	}
 	defer w.parkMu.Unlock()
 	w.parked = append(w.parked, job)
+	w.spill.append(job) // MEM-2768: survives restart; replay is a cheap no-op
 	w.scheduleLocked(recheck)
 	return true
 }
@@ -265,6 +306,7 @@ func (w *EmbeddingWorker) releaseParked() {
 		}
 	}
 	w.parked = still
+	w.spill.maybeCompact(still) // MEM-2768: drop spilled lines that left parked
 	if len(still) > 0 {
 		w.scheduleLocked(recheck)
 	}

@@ -135,6 +135,9 @@ func grpcError(code codes.Code, err error) error {
 	if errors.Is(err, ErrSearchBusy) || asTenantLimitError(err) != nil { // GO-053, GO-054
 		code = codes.ResourceExhausted
 	}
+	if asWriteAdmissionError(err) != nil { // MEM-2768: saturated writer → retryable
+		code = codes.Unavailable
+	}
 	return status.Error(code, err.Error())
 }
 
@@ -167,6 +170,9 @@ func mcpQuotaContent(err error) map[string]any {
 	}
 	if te := tenantLimitDetail(err); te != nil { // GO-054
 		return te
+	}
+	if ae := asWriteAdmissionError(err); ae != nil { // MEM-2768
+		return ae.detail()
 	}
 	return searchBusyDetail(err) // GO-053: nil unless the search limit refused
 }

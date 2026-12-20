@@ -121,7 +121,7 @@ func (s *Server) DBUpdateC(collection string, fn func(*bolt.Tx) error) error {
 	if err != nil {
 		return err
 	}
-	return db.Update(fn)
+	return s.admittedWrite(func() error { return db.Update(fn) })
 }
 
 // DBViewAll runs fn in a read transaction on every file holding collection
@@ -160,6 +160,20 @@ type serverRouter struct{ s *Server }
 func (r serverRouter) ForRead(c string) *bolt.DB           { return r.s.collectionDB(c) }
 func (r serverRouter) ForWrite(c string) (*bolt.DB, error) { return r.s.collectionDBForWrite(c) }
 func (r serverRouter) All() []*bolt.DB                     { return r.s.collectionDBs() }
+
+// UpdateAdmitted is boltx.AdmittedRouter: collection-data components'
+// write transactions (FTS, vectors, geo, TTL, temporal) count against the
+// same admission bound as Server.DBUpdateC, so a saturated host refuses
+// them fast instead of piling them on the bbolt writer lock (MEM-2768).
+func (r serverRouter) UpdateAdmitted(collection string, fn func(*bolt.Tx) error) error {
+	return r.s.admittedWrite(func() error {
+		db, err := r.s.collectionDBForWrite(collection)
+		if err != nil {
+			return err
+		}
+		return db.Update(fn)
+	})
+}
 
 // docBytes is a copy of a document's stored record, read from the file of
 // its collection, or nil. For code that loads documents of several

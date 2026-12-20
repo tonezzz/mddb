@@ -89,6 +89,8 @@ Trace export over OTLP/HTTP JSON (OPS-024). Off unless `MDDB_OTEL_ENDPOINT` is s
 | `MDDB_ADDR` | `":11023"` | string | — | Legacy alias for `MDDB_HTTP_ADDR` |
 | `MDDB_HTTP_READ_TIMEOUT` | `30s` | duration | — | Time allowed to read a whole request, body included. `0` = no limit. Applies to the HTTP API and the MCP HTTP listener |
 | `MDDB_HTTP_WRITE_TIMEOUT` | `30s` | duration | — | Time allowed from reading the request to writing the response. `0` = no limit. A response that misses it is dropped by the connection, so it is logged as `response not delivered`. `add-batch`, `delete-batch`, `backup`, `restore`, `vector-reindex`, `fts-reindex`, `import-url` and `import-wiki` lift it for their own response |
+| `MDDB_WRITE_MAX_INFLIGHT` | `16` | int | (fork) Write transactions allowed in flight at once, over every transport and every collection-data store (docs, meta-index, FTS, vectors, geo, TTL). bbolt has one writer per file, so past this bound callers wait up to `MDDB_WRITE_ADMISSION_WAIT` and are then refused with `503` + `Retry-After` (gRPC `UNAVAILABLE`, code `WRITE_ADMISSION_SATURATED`) instead of queueing on the writer lock for minutes. `0` disables the gate. In-flight/refused counts show on `/health` as `writeAdmission` |
+| `MDDB_WRITE_ADMISSION_WAIT` | `5s` | duration | (fork) How long a write waits for an admission slot before the `503` refusal |
 
 ---
 
@@ -503,6 +505,7 @@ Query parameters on `GET /v1/audit`: `from` / `to` (RFC3339) or `fromNanos` / `t
 | `MDDB_EMBEDDING_QUEUE_SIZE` | `1000` | int | Pending embedding jobs the worker will hold — per tenant since v2.19.8 (collections outside any namespace share one queue), and the workers take one tenant's job after another's. Raise it for large imports; it was hardcoded before |
 | `MDDB_EMBEDDING_QUEUE_WAIT` | `5s` | duration | How long a write waits for room in its tenant's full queue. Since v2.19.8 a job that found no room is **parked** — it stays `pending` in `/v1/indexing-status` and goes back on the queue as soon as there is room — instead of being dropped. `0` parks at once |
 | `MDDB_EMBEDDING_PARK_MAX` | `100000` | int | (v2.19.8+) Jobs the worker keeps parked — waiting for room in the queue or for an embedding budget — over all tenants. Past it a job is dropped as before: stored without its vector, counted in `/v1/vector-stats` `queue.dropped` and `mddb_operations_total{operation="embedding",label="dropped"}`. `0` restores the drop-when-full behaviour of 2.15–2.19.7 |
+| `MDDB_EMBED_SPILL_FILE` | `<database>.embed-queue` | path | (fork) Append-only JSONL spill of parked embed jobs, reloaded into `parked` on start so a restart does not drop them (the queue itself still drains gracefully on `Stop`). Replayed jobs are no-ops when the document's embedding is already current. `off` disables spilling |
 | `MDDB_EMBEDDING_BREAKER_THRESHOLD` | `8` | int | (fork) Consecutive provider `Embed` failures that open the embed circuit breaker; `0` disables it |
 | `MDDB_EMBEDDING_BREAKER_BASE` | `30s` | duration | (fork) First breaker cooldown; doubles per re-trip up to `MDDB_EMBEDDING_BREAKER_MAX` |
 | `MDDB_EMBEDDING_BREAKER_MAX` | `10m` | duration | (fork) Longest breaker cooldown between half-open trials |

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Write admission backpressure (fork, MEM-2768).** Every collection-data write transaction — documents, meta-index, FTS, vectors, geo, TTL, across HTTP, gRPC, MCP and GraphQL — now counts against `MDDB_WRITE_MAX_INFLIGHT` slots (default 16, `0` disables). A write that finds no slot within `MDDB_WRITE_ADMISSION_WAIT` (default `5s`) is refused with `503` + `Retry-After` and code `WRITE_ADMISSION_SATURATED` (gRPC `UNAVAILABLE`) instead of queueing on the single bbolt writer for minutes — the pileup behind the 2026-12-19/20 idc03 wedge. In-flight and refused counts appear on `/health` as `writeAdmission`.
+- **Durable embed spill (fork, MEM-2768).** Parked embedding jobs are appended to `<database>.embed-queue` (JSONL, `MDDB_EMBED_SPILL_FILE` to override, `off` to disable) and reloaded into `parked` on start, so a restart no longer drops embeds that were waiting on provider or queue room. Replays are no-ops for documents whose embedding is already current; the spill converges to the parked set via periodic compaction.
+
 ## [2.19.14] - 2026-11-30
 
 A client could not tell a collection that does not exist from one where nothing matched, and `/v1/stats` could miss a collection for hours after it was created. This release answers both, names the commit a local `mddb-cli` was built from, and documents the permission every HTTP route needs. One answer changes its status: a search of a collection that does not exist is now `404` (see Changed); the rest is additive.

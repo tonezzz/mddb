@@ -391,6 +391,10 @@ func bad(w http.ResponseWriter, err error) {
 	if writeTenantLimit(w, err) {
 		return
 	}
+	// MEM-2768: a saturated write queue is 503 + Retry-After, not a 400.
+	if writeAdmissionError(w, err) {
+		return
+	}
 	// DOC-018: a request for something that does not exist is not a bad
 	// request; the body keeps its shape.
 	if errors.Is(err, errNotFound) {
@@ -448,7 +452,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if update := s.UpdateStatus; update != nil {
 		body["update"] = update
 	}
-	s.healthFreelist(body)                  // #333: reads served, writes waiting for the freelist
+	s.healthFreelist(body)                                               // #333: reads served, writes waiting for the freelist
+	if inflight, limit, refused := s.writeAdmission.stats(); limit > 0 { // MEM-2768
+		body["writeAdmission"] = map[string]any{
+			"inflight": inflight, "limit": limit, "refused": refused,
+		}
+	}
 	if l := s.vectorLoad.Load(); l != nil { // #346
 		if p := l.progress(); p != nil {
 			body["vectorIndex"] = map[string]any{"ready": false, "progress": p}

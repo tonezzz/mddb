@@ -40,8 +40,20 @@ func View(r Router, collection string, fn func(*bolt.Tx) error) error {
 	return r.ForRead(collection).View(fn)
 }
 
+// AdmittedRouter is an optional Router extension: when the router has a
+// write-admission gate, Update runs fn through it so the component's write
+// transaction counts against the same bound as the server's own writes
+// (mddb MEM-2768). Routers without it keep the ungated path.
+type AdmittedRouter interface {
+	Router
+	UpdateAdmitted(collection string, fn func(*bolt.Tx) error) error
+}
+
 // Update runs fn in a write transaction on the file holding collection.
 func Update(r Router, collection string, fn func(*bolt.Tx) error) error {
+	if g, ok := r.(AdmittedRouter); ok {
+		return g.UpdateAdmitted(collection, fn)
+	}
 	db, err := r.ForWrite(collection)
 	if err != nil {
 		return err
