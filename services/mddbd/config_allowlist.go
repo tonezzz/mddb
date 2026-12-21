@@ -129,7 +129,7 @@ var configKeys = map[string]configClass{
 	"MDDB_EMBEDDING_CHUNK_SIZE": cfgPublic, "MDDB_EMBEDDING_DIMENSIONS": cfgPublic,
 	"MDDB_EMBEDDING_IMAGE_MODEL": cfgPublic, "MDDB_EMBEDDING_JOB_MAX_ATTEMPTS": cfgPublic,
 	"MDDB_EMBEDDING_MODEL": cfgPublic, "MDDB_EMBEDDING_PROVIDER": cfgPublic,
-	"MDDB_EMBEDDING_QUEUE_SIZE": cfgPublic, "MDDB_EMBEDDING_QUEUE_WAIT": cfgPublic, "MDDB_EMBEDDING_SKIP_COLLECTIONS": cfgPublic, "MDDB_ES_COMPAT": cfgPublic, "MDDB_QDRANT_COMPAT": cfgPublic,
+	"MDDB_EMBEDDING_QUEUE_SIZE": cfgPublic, "MDDB_EMBEDDING_QUEUE_WAIT": cfgPublic, "MDDB_EMBEDDING_SKIP_COLLECTIONS": cfgPublic, "MDDB_EMBED_SPILL_FILE": cfgHidden, "MDDB_ES_COMPAT": cfgPublic, "MDDB_QDRANT_COMPAT": cfgPublic,
 	"MDDB_EXTREME": cfgPublic, "MDDB_FEATURES_FORCE_OFF": cfgPublic, "MDDB_FREELIST_BACKGROUND": cfgPublic, "MDDB_FREELIST_SYNC": cfgPublic,
 	"MDDB_FREELIST_SYNC_THRESHOLD": cfgPublic, "MDDB_FTS_DEFAULT_LANG": cfgPublic, "MDDB_FTS_STEMMING": cfgPublic,
 	"MDDB_GRAPHQL_ENABLED": cfgPublic, "MDDB_GRAPHQL_PLAYGROUND": cfgPublic, "MDDB_GRPC_ENABLED": cfgPublic,
@@ -176,6 +176,7 @@ var configKeys = map[string]configClass{
 	"MDDB_VECTOR_INDEX_CHECKPOINT_CHANGES": cfgPublic,
 	"MDDB_VECTOR_PARALLEL_WORKERS":         cfgPublic, "MDDB_VECTOR_RAM_LIMIT_BYTES": cfgPublic, "MDDB_VERIFY_TIMEOUT": cfgPublic,
 	"MDDB_WIKI_MAX_DECOMPRESSED_BYTES": cfgPublic, "MDDB_WIKI_MAX_PAGES": cfgPublic,
+	"MDDB_WRITE_ADMISSION_WAIT": cfgPublic, "MDDB_WRITE_MAX_INFLIGHT": cfgPublic,
 }
 
 // renderConfig renders the value of configuration variable key for aud. set
