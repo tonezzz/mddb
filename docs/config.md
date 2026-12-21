@@ -510,6 +510,8 @@ Query parameters on `GET /v1/audit`: `from` / `to` (RFC3339) or `fromNanos` / `t
 | `MDDB_EMBEDDING_BREAKER_BASE` | `30s` | duration | (fork) First breaker cooldown; doubles per re-trip up to `MDDB_EMBEDDING_BREAKER_MAX` |
 | `MDDB_EMBEDDING_BREAKER_MAX` | `10m` | duration | (fork) Longest breaker cooldown between half-open trials |
 | `MDDB_EMBEDDING_JOB_MAX_ATTEMPTS` | `50` | int | (fork) Failed processings a queued embedding job survives via requeue before it drops — roughly an eight-hour provider outage at the breaker's max cooldown |
+| `MDDB_EMBEDDING_SKIP_COLLECTIONS` | `""` | string | (fork) Comma-separated collection names whose documents are written without embedding jobs — trailing `*` matches by prefix. Skipped collections keep full-text search but get no vectors; they are also excluded from the vector index (see `MDDB_VECTOR_SKIP_COLLECTIONS`) |
+| `MDDB_VECTOR_SKIP_COLLECTIONS` | `""` | string | (fork) Comma-separated collection names excluded from the vector index entirely: the startup vector load, per-write indexing, reindex and the embedding counts of `/v1/vector-stats`. Embed-skipped collections are always vector-skipped — they can never receive new vectors, so indexing their stored set is a frozen snapshot that still costs every boot. Same `*` = prefix syntax; adds to the embed-skip set rather than replacing it |
 | `MDDB_EMBEDDING_CACHE_SIZE` | `1024` | int | Embeddings held in the query cache; `0` disables caching |
 | `MDDB_EMBEDDING_CACHE_TTL` | `3600` | int | Cache entry lifetime in seconds |
 

@@ -61,7 +61,12 @@ func (s *Server) collectionQuantType(collection string) vec.QuantizationType {
 }
 
 // add indexes a document's summary vector, replacing the one it had.
+// A vector-skipped collection has no index here either — the summary and
+// image indexes are vector indexes too.
 func (x *summaryIndex) add(collection, docID string, v []float32, diskOnly bool) error {
+	if vectorIndexSkipped(collection) {
+		return nil
+	}
 	x.remove(collection, docID)
 	var err error
 	if diskOnly {

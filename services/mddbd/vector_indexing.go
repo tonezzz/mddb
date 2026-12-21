@@ -37,6 +37,13 @@ func (s *Server) indexChunk(collection, chunkKey string, vec []float32, diskOnly
 // unless pending names it as one the checkpoint did not cover. A nil pending
 // adds to every index.
 func (s *Server) indexChunkWhere(collection, chunkKey string, vec []float32, diskOnly bool, pending annPending) error {
+	// A vector-skipped collection has no in-memory index: the vector stays
+	// in the store, but no searcher is asked to hold it. This is the one
+	// choke point every writer passes — the embedding worker, replication,
+	// reindex and the startup load.
+	if vectorIndexSkipped(collection) {
+		return nil
+	}
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil {

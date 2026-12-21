@@ -251,17 +251,25 @@ func (s *Server) walkStats() (*dbStatsSnapshot, error) {
 }
 
 // addVectorCounts adds every collection's embeddings and chunks through get.
+// A vector-skipped collection adds neither: its stored vectors are not
+// indexed, and these counts describe what the indexes hold.
 func (s *Server) addVectorCounts(get func([]byte) *collectionCounts) {
 	if s.VectorStore == nil {
 		return
 	}
 	if counts, err := s.VectorStore.CountByCollection(); err == nil {
 		for name, n := range counts {
+			if vectorIndexSkipped(name) {
+				continue
+			}
 			get([]byte(name)).Embeddings = n
 		}
 	}
 	if counts, err := s.VectorStore.CountChunksByCollection(); err == nil {
 		for name, n := range counts {
+			if vectorIndexSkipped(name) {
+				continue
+			}
 			get([]byte(name)).Chunks = n
 		}
 	}

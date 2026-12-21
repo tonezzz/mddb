@@ -151,6 +151,9 @@ type chunkIndexer interface {
 type flatIndexer struct{ index *vec.VectorIndex }
 
 func (f flatIndexer) IndexChunk(collection, chunkKey string, vector []float32) error {
+	if vectorIndexSkipped(collection) {
+		return nil
+	}
 	return f.index.Add(collection, chunkKey, vector)
 }
 
@@ -220,16 +223,11 @@ func embeddingEnqueueWait() time.Duration {
 // Pending is the worker's in-flight job tracker (GO-042).
 func (w *EmbeddingWorker) Pending() *pending.Tracker { return w.pending }
 
-// embeddingSkipped reports whether a collection is configured to skip
-// embedding entirely (MDDB_EMBEDDING_SKIP_COLLECTIONS): a comma-separated
-// list of collection names, a trailing '*' matching by prefix. Telemetry
-// collections such as job-runs write far more documents than semantic
-// search over them is worth — during the 2026-12-18 provider outage their
-// failed embeds dominated the retry queue for hours. Skipped documents
-// keep full-text search; they simply get no vectors unless reindexed.
-func embeddingSkipped(collection string) bool {
-	for _, name := range strings.Split(
-		envconf.String("MDDB_EMBEDDING_SKIP_COLLECTIONS", ""), ",") {
+// collectionSkipListed reports whether collection matches a skip list: a
+// comma-separated list of collection names, a trailing '*' matching by
+// prefix.
+func collectionSkipListed(list, collection string) bool {
+	for _, name := range strings.Split(list, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -244,6 +242,34 @@ func embeddingSkipped(collection string) bool {
 		}
 	}
 	return false
+}
+
+// embeddingSkipped reports whether a collection is configured to skip
+// embedding entirely (MDDB_EMBEDDING_SKIP_COLLECTIONS): a comma-separated
+// list of collection names, a trailing '*' matching by prefix. Telemetry
+// collections such as job-runs write far more documents than semantic
+// search over them is worth — during the 2026-12-18 provider outage their
+// failed embeds dominated the retry queue for hours. Skipped documents
+// keep full-text search; they simply get no vectors unless reindexed.
+func embeddingSkipped(collection string) bool {
+	return collectionSkipListed(
+		envconf.String("MDDB_EMBEDDING_SKIP_COLLECTIONS", ""), collection)
+}
+
+// vectorIndexSkipped reports whether a collection is excluded from the
+// vector index entirely: the startup load, per-write indexing, reindex and
+// the embedding counts of /v1/vector-stats. A collection skipped for
+// embedding is always vector-skipped — it can never receive new vectors,
+// so an index over its stored set would be a frozen snapshot that still
+// costs every boot (job-runs: ~330k legacy vectors, minutes of bbolt scan
+// on each restart, nothing vector-searches it). MDDB_VECTOR_SKIP_COLLECTIONS
+// adds collections on top of that set, with the same comma-separated,
+// '*' = prefix syntax.
+func vectorIndexSkipped(collection string) bool {
+	return collectionSkipListed(
+		envconf.String("MDDB_EMBEDDING_SKIP_COLLECTIONS", ""), collection) ||
+		collectionSkipListed(
+			envconf.String("MDDB_VECTOR_SKIP_COLLECTIONS", ""), collection)
 }
 
 // maxEmbeddingJobAttempts is how many failed processings a job survives

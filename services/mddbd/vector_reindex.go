@@ -43,6 +43,9 @@ func (s *Server) reindexVectors(ctx context.Context, collection string, force bo
 	if s.Embedding == nil {
 		return res, errNoEmbeddingProvider
 	}
+	if vectorIndexSkipped(collection) {
+		return res, fmt.Errorf("collection %q is excluded from the vector index by the skip list; there is nothing to reindex", collection)
+	}
 	// GO-054: a slot of the server's and the tenant's reindex limits.
 	ctx, release, err := s.reindexSlot(ctx, collection, nil)
 	if err != nil {

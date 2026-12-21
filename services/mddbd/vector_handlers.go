@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"mddb/internal/embedding"
 	"mddb/internal/envconf"
@@ -11,6 +12,7 @@ import (
 	"mddb/internal/storage"
 	vec "mddb/internal/vector"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -136,14 +138,35 @@ func (s *Server) loadVectorIndex() {
 		return
 	}
 
+	// Collections the vector skip list excludes are never loaded: their
+	// stored vectors stay in BoltDB untouched, but no in-memory index is
+	// built for them and they report ready at once, as a collection with
+	// no vectors does. counts itself is left intact — sweepCheckpoints
+	// still sees them, so a skipped collection keeps its checkpoint for
+	// the day the skip is lifted.
+	loadCounts := make(map[string]int, len(counts))
+	var vectorSkipped []string
+	for c, n := range counts {
+		if vectorIndexSkipped(c) {
+			vectorSkipped = append(vectorSkipped, c)
+			continue
+		}
+		loadCounts[c] = n
+	}
+	if len(vectorSkipped) > 0 {
+		sort.Strings(vectorSkipped)
+		slog.Info("collections excluded from the vector index by the skip list; stored vectors untouched",
+			"collections", vectorSkipped)
+	}
+
 	// #346: progress, smallest collections first, each searchable when done.
-	load := newVectorLoadState(counts)
+	load := newVectorLoadState(loadCounts)
 	s.vectorLoad.Store(load)
 	defer load.finish()
 
 	// GO-047: the trainable indexes train behind the load, so a collection
 	// is searchable by flat and HNSW as soon as its vectors are in.
-	train := s.startVectorTraining(len(counts))
+	train := s.startVectorTraining(len(loadCounts))
 	defer train.close()
 
 	totalLoaded := 0
@@ -167,7 +190,7 @@ func (s *Server) loadVectorIndex() {
 		searcher.SetReady()
 	}
 	slog.Info("vector index loaded",
-		"documents", totalLoaded, "collections", len(counts), "elapsed", time.Since(start),
+		"documents", totalLoaded, "collections", len(loadCounts), "elapsed", time.Since(start),
 		"algorithms", strings.Join(searcherNames(s), ", "))
 	// SRCH-023: checkpoints of collections that are gone, then the writer.
 	s.sweepCheckpoints(counts)
@@ -182,6 +205,9 @@ func (s *Server) loadVectorIndex() {
 // installed and trains at once. A collection whose vectors are disabled — a
 // pack embedded by another model — is skipped.
 func (s *Server) loadCollectionVectors(collection string, load *vectorLoadState) (map[string][]float32, bool) {
+	if vectorIndexSkipped(collection) {
+		return nil, false
+	}
 	if s.collectionVectorsDisabled(collection) {
 		slog.Warn("not loading the vectors of a corpus pack made with another embedding model; its hybrid search uses full text only",
 			"collection", collection)
@@ -601,6 +627,10 @@ func (s *Server) handleVectorReindex(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Embedding == nil {
 		bad(w, errNoEmbeddingProvider)
+		return
+	}
+	if vectorIndexSkipped(req.Collection) {
+		bad(w, fmt.Errorf("collection %q is excluded from the vector index by the skip list; there is nothing to reindex", req.Collection))
 		return
 	}
 	// #347: a large reindex outlasts any sensible request; run it as a job.
