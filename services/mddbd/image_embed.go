@@ -86,7 +86,7 @@ func (r imageRefresh) run(ctx context.Context, collection, docID string, force b
 		return jobDone, nil // deleted while it was embedded (#331)
 	}
 	if err := r.store.PutImage(collection, docID, vector, ie.ImageModel(), hash); err != nil {
-		return jobFailed, fmt.Errorf("image %s: store: %w", docID, err)
+		return jobStoreFailed, fmt.Errorf("image %s: store: %w", docID, err)
 	}
 	if err := r.index.IndexImage(collection, docID, vector); err != nil {
 		return jobFailed, fmt.Errorf("image %s: index: %w", docID, err)

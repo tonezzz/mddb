@@ -69,7 +69,7 @@ func (r summaryRefresh) run(ctx context.Context, collection, docID, summary stri
 		return jobDone, nil // deleted while it was embedded (#331)
 	}
 	if err := r.store.PutSummary(collection, docID, vector, r.provider.Model(), hash); err != nil {
-		return jobFailed, fmt.Errorf("summary of %s: store: %w", docID, err)
+		return jobStoreFailed, fmt.Errorf("summary of %s: store: %w", docID, err)
 	}
 	if err := r.index.IndexSummary(collection, docID, vector); err != nil {
 		return jobFailed, fmt.Errorf("summary of %s: index: %w", docID, err)

@@ -222,6 +222,31 @@ func (w *EmbeddingWorker) run(job EmbeddingJob) {
 			recheck = w.budget.nextCheck()
 		}
 		w.park(job, recheck)
+	case jobStoreFailed:
+		// The provider did its job; the store refused the vectors — almost
+		// always write-admission saturation (MEM-3515). Requeueing would
+		// re-embed every chunk on the next pass, answering a saturated
+		// writer with more provider load: the 2026-12-28 wedge amplifier.
+		// Park instead — paced by storeRetryWait, spilled like any parked
+		// job, and still bounded by maxJobAttempts so a permanently broken
+		// store cannot park a job forever.
+		sp.SetString("mddb.embedding.outcome", "store_parked")
+		job.Attempts++
+		if job.Attempts >= w.maxJobAttempts {
+			slog.Error("embedding job dropped after max attempts — document will have no vector until reindexed",
+				"collection", job.Collection, "docID", job.DocID,
+				"attempts", job.Attempts)
+			w.dropJob(job)
+		} else {
+			slog.Warn("embedding store failed, parking job",
+				"collection", job.Collection, "docID", job.DocID,
+				"attempts", job.Attempts, "maxAttempts", w.maxJobAttempts,
+				"retryIn", w.storeRetryWait)
+			w.park(job, w.storeRetryWait)
+		}
+		if w.metrics != nil {
+			w.metrics.IncOp("embedding", "store_parked")
+		}
 	case jobFailed:
 		sp.SetError(errEmbeddingJobFailed)
 		job.Attempts++
