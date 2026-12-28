@@ -603,3 +603,58 @@ func TestEmbeddingWorker_AttemptBudgetDropsPoisonJob(t *testing.T) {
 		t.Errorf("retried = %d, want 1 — first failure requeues, second drops", retried)
 	}
 }
+
+// MEM-3515: a store refusal (here every PutChunks fails — no vectors
+// bucket) must park the job for a paced retry, not hot-requeue it into a
+// fresh provider call. The wedge amplifier was exactly that loop: saturated
+// write admission -> store fails -> requeue -> re-embed -> more provider
+// load -> deeper saturation.
+func TestEmbeddingWorker_StoreFailureParksJob(t *testing.T) {
+	t.Setenv("MDDB_EMBEDDING_STORE_RETRY_WAIT", "100ms")
+	vs := covAVectorStore(t, false) // no vectors bucket: every PutChunks fails
+	vi := vector.NewVectorIndex()
+	vi.SetReady()
+	provider := &embWorkerMockProvider{
+		model:  "test-model",
+		dims:   3,
+		vector: []float32{0.1, 0.2, 0.3},
+	}
+	w := NewEmbeddingWorker(provider, vs, vi, 10)
+	w.Start(1)
+	defer w.Stop()
+
+	if !w.Enqueue(EmbeddingJob{Collection: "c", DocID: "d", ContentMD: "body"}) {
+		t.Fatal("enqueue refused")
+	}
+
+	// The job must reach the parked state — pending, waiting out
+	// storeRetryWait — rather than cycling the immediate requeue path.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		parked := 0
+		for _, n := range w.ParkedDepths() {
+			parked += n
+		}
+		if parked > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("store-failed job never parked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Across several park cycles the provider is re-asked (the vectors were
+	// never persisted, so each retry re-embeds) — but paced, and never via
+	// the jobFailed requeue path.
+	time.Sleep(550 * time.Millisecond)
+	calls := provider.getCallCount()
+	if calls < 2 {
+		t.Fatalf("embed calls = %d, want >= 2 — the parked job never retried", calls)
+	}
+	if _, _, dropped, retried, _ := w.QueueStats(); retried != 0 {
+		t.Errorf("retried = %d, want 0 — a store failure must not take the requeue path", retried)
+	} else if dropped != 0 {
+		t.Errorf("dropped = %d, want 0 — 550ms of 100ms park cycles stays far under maxJobAttempts", dropped)
+	}
+}

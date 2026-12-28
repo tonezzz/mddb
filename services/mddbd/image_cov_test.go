@@ -82,7 +82,7 @@ func TestImageRefreshFailures(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	r = imageRefresh{provider: p, store: vec.NewVectorStore(db), index: serverIndexes{s}}
-	if out, err := r.run(ctx, "mm", id, true); out != jobFailed || err == nil || !strings.Contains(err.Error(), "store") {
+	if out, err := r.run(ctx, "mm", id, true); out != jobStoreFailed || err == nil || !strings.Contains(err.Error(), "store") {
 		t.Fatalf("store: %v %v", out, err)
 	}
 	// Retries wait between attempts, and the worker logs and counts a

@@ -175,7 +175,7 @@ func TestSummaryRefresh_Branches(t *testing.T) {
 
 	noBucket := r
 	noBucket.store = vec.NewVectorStore(bareDB(t))
-	if out, err := noBucket.run(ctx, "c", "h", "five", false); out != jobFailed || err == nil || !strings.Contains(err.Error(), "store") {
+	if out, err := noBucket.run(ctx, "c", "h", "five", false); out != jobStoreFailed || err == nil || !strings.Contains(err.Error(), "store") {
 		t.Fatalf("store failure: %v %v", out, err)
 	}
 

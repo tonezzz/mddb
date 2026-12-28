@@ -115,6 +115,12 @@ type EmbeddingWorker struct {
 	// windows produced. nil = spilling disabled.
 	spill *embedSpill
 
+	// storeRetryWait is how long a job whose vectors the store refused waits
+	// before it is queued again (MEM-3515). Parked, not requeued: the wait
+	// is what keeps a saturated writer from being answered with a fresh
+	// provider call per job per second.
+	storeRetryWait time.Duration
+
 	// observe is told the tenant and queue wait of every job a worker takes
 	// (GO-054: mddb_tenant_queue_wait_seconds). nil = nobody asks.
 	observe func(tenant string, waited time.Duration)
@@ -133,6 +139,13 @@ const (
 	jobDone   jobOutcome = iota // embedded, or nothing to embed
 	jobFailed                   // left without the vectors it should have
 	jobParked                   // waiting for the collection's embedding budget
+	// jobStoreFailed: the vectors were computed but the store refused them —
+	// write-admission saturation, not a provider or document fault. The job
+	// parks for a paced retry instead of hot-requeueing: a requeue re-embeds
+	// every chunk, so during the 2026-12-28 mddb-cms wedge each saturated
+	// store slot was answered with another full provider call, deepening the
+	// very saturation that caused it (MEM-3515).
+	jobStoreFailed
 )
 
 // chunkIndexer is where freshly embedded chunks go.
@@ -178,6 +191,7 @@ func NewEmbeddingWorker(provider embedding.Provider, store *vec.VectorStore, ind
 		chunkSize:      envconf.Int("MDDB_EMBEDDING_CHUNK_SIZE", 1500),
 		chunkEnabled:   envconf.String("MDDB_EMBEDDING_CHUNK_ENABLED", "true") == "true",
 		enqueueWait:    embeddingEnqueueWait(),
+		storeRetryWait: embeddingStoreRetryWait(),
 		indexer:        flatIndexer{index},
 		pending:        pending.New(),
 		breaker:        newEmbedBreaker(),
@@ -216,6 +230,26 @@ func embeddingEnqueueWait() time.Duration {
 		slog.Warn("MDDB_EMBEDDING_QUEUE_WAIT is not a duration; using the default",
 			"value", raw, "default", "5s")
 		return 5 * time.Second
+	}
+	return d
+}
+
+// embeddingStoreRetryWait reads how long a store-refused embedding job
+// parks before its next attempt (MEM-3515). The default paces retries to
+// two a minute per job — fast enough to drain a seconds-long admission
+// blip, slow enough that a saturated writer is not answered with a fresh
+// provider call per job per second. MDDB_EMBEDDING_STORE_RETRY_WAIT=0
+// restores the old immediate-requeue behaviour.
+func embeddingStoreRetryWait() time.Duration {
+	raw := strings.TrimSpace(envconf.String("MDDB_EMBEDDING_STORE_RETRY_WAIT", "30s"))
+	if raw == "" {
+		return 30 * time.Second
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		slog.Warn("MDDB_EMBEDDING_STORE_RETRY_WAIT is not a duration; using the default",
+			"value", raw, "default", "30s")
+		return 30 * time.Second
 	}
 	return d
 }
@@ -286,10 +320,11 @@ func maxEmbeddingJobAttempts() int {
 }
 
 // processJob embeds one document. It reports jobFailed when the document was
-// left without the vectors it should have: the provider failed or storing
-// failed. Nothing to do — unchanged content, no chunks, a deleted document —
-// is jobDone. jobParked means the collection has spent its embedding budget
-// and no provider call was made.
+// left without the vectors it should have and the provider was at fault, and
+// jobStoreFailed when the vectors were computed but the store refused them —
+// the two retry differently (MEM-3515). Nothing to do — unchanged content, no
+// chunks, a deleted document — is jobDone. jobParked means the collection has
+// spent its embedding budget and no provider call was made.
 // embeddingRetryDelay is the backoff unit between embedding attempts: the
 // worker waits one unit after the first failure, two after the second. A
 // variable only so tests of the failure path need not wait six seconds.
@@ -307,6 +342,27 @@ func (w *EmbeddingWorker) processJob(job EmbeddingJob) jobOutcome {
 		return out
 	}
 	return w.processImage(job) // RAG-010, image_embed.go
+}
+
+// putChunks stores the computed chunk embeddings, retrying briefly when the
+// write-admission gate refused the transaction (MEM-3515). Admission
+// saturation is usually a seconds-long blip; a short in-worker retry saves
+// the job a park cycle — and, more importantly, saves the provider a full
+// re-embed of every chunk, which is what turned the 2026-12-28 wedge into a
+// self-reinforcing loop. Only WriteAdmissionError retries: any other store
+// error goes straight to the park path.
+func (w *EmbeddingWorker) putChunks(collection, docID string, chunks []vec.ChunkEmbedding, contentHash string) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		err = w.vectorStore.PutChunks(collection, docID, chunks, w.provider.Model(), contentHash)
+		if err == nil || asWriteAdmissionError(err) == nil {
+			return err
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * embeddingRetryDelay)
+		}
+	}
+	return err
 }
 
 // embedBreaker is a provider-outage circuit breaker for the whole
@@ -552,9 +608,9 @@ func (w *EmbeddingWorker) processChunks(job EmbeddingJob) jobOutcome {
 
 	// Store all chunks in BoltDB
 	noteEmbeddingProvenance(w.vectorStore, job.Collection, w.provider)
-	if err := w.vectorStore.PutChunks(job.Collection, job.DocID, chunkEmbeddings, w.provider.Model(), contentHash); err != nil {
+	if err := w.putChunks(job.Collection, job.DocID, chunkEmbeddings, contentHash); err != nil {
 		slog.Error("failed to store embedding", "collection", job.Collection, "docID", job.DocID, "err", err)
-		return jobFailed
+		return jobStoreFailed
 	}
 
 	// Update the in-memory indexes — all of them, through the indexer. Which
