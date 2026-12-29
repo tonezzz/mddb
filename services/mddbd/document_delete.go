@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"log/slog"
 	"strconv"
 
 	"mddb/internal/binlog"
@@ -133,6 +134,42 @@ func (s *Server) dropDocumentVectors(collection, docID string) {
 				break
 			}
 			searcher.Remove(collection, docID+"#"+strconv.Itoa(i))
+		}
+	}
+}
+
+// dropBatchVectors is dropDocumentVectors for a committed batch delete
+// (MEM-3288): the vector store's bolt records go through DeleteDocs' batched
+// transactions and the image bytes through one transaction, while the
+// in-memory indexes are still cleaned per document — the same split
+// dropDocumentVectors makes for one.
+func (s *Server) dropBatchVectors(collection string, docIDs []string) {
+	if len(docIDs) == 0 {
+		return
+	}
+	if s.VectorStore != nil {
+		if err := s.VectorStore.DeleteDocs(collection, docIDs); err != nil {
+			slog.Warn("removing a deleted batch from the vector store failed",
+				"collection", collection, "documents", len(docIDs), "err", err)
+		}
+	}
+	s.deleteImageBytesBatch(collection, docIDs)
+	for _, docID := range docIDs {
+		s.summaries().remove(collection, docID)
+		s.imageIndex().remove(collection, docID)
+	}
+	if s.VectorStore == nil {
+		return
+	}
+	for _, docID := range docIDs {
+		for _, searcher := range s.VectorSearchers {
+			searcher.Remove(collection, docID)
+			for i := 0; i < 100; i++ {
+				if searcher.CollectionSize(collection) == 0 {
+					break
+				}
+				searcher.Remove(collection, docID+"#"+strconv.Itoa(i))
+			}
 		}
 	}
 }

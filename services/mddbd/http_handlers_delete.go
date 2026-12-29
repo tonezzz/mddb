@@ -4,8 +4,8 @@ import (
 	"errors"
 	"log/slog"
 	json "mddb/internal/jsonx"
+	proto "mddb/proto"
 	"net/http"
-	"strings"
 )
 
 // handleDelete deletes a single document from a collection
@@ -73,34 +73,29 @@ func (s *Server) handleDeleteBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var deleted, notFound, failed int
-	var errs []string
-	for _, d := range req.Documents {
-		if d.Key == "" || d.Lang == "" {
-			failed++
-			errs = append(errs, "missing key or lang")
-			continue
-		}
-		if err := s.deleteDocumentInternal(req.Collection, d.Key, d.Lang); err != nil {
-			if strings.Contains(err.Error(), "not found") {
-				notFound++
-			} else {
-				failed++
-				errs = append(errs, err.Error())
-			}
-			continue
-		}
-		deleted++
+	// The same BatchDeleter gRPC and MCP use: parallel lookup plus one
+	// transaction for the document deletes, then batched clean-up of the
+	// full-text, TTL, geo and vector entries. The per-document loop this
+	// replaces paid several bolt commits per document — ~193s for 500 on the
+	// ops bank (MEM-3288).
+	protoDocs := make([]*proto.DeleteDocument, len(req.Documents))
+	for i, d := range req.Documents {
+		protoDocs[i] = &proto.DeleteDocument{Key: d.Key, Lang: d.Lang}
+	}
+	resp, err := NewBatchDeleter(s, 8).ProcessBatchDelete(r.Context(), req.Collection, protoDocs)
+	if err != nil {
+		bad(w, err)
+		return
 	}
 
 	ok(w, map[string]interface{}{
-		"deleted":  deleted,
-		"notFound": notFound,
+		"deleted":  resp.Deleted,
+		"notFound": resp.NotFound,
 		// Deprecated since 2.19.0: the snake_case spelling of notFound, kept
 		// for callers written against it; to be removed in a later minor.
-		"not_found": notFound,
-		"failed":    failed,
-		"errors":    errs,
+		"not_found": resp.NotFound,
+		"failed":    resp.Failed,
+		"errors":    resp.Errors,
 	})
 }
 

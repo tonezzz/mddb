@@ -332,6 +332,74 @@ func (vs *VectorStore) Delete(collection, docID string) error {
 	})
 }
 
+// vecDeleteBatch bounds a write transaction in DeleteDocs: a batch delete
+// removes hundreds of documents, and one transaction per document paid an
+// fsync each (MEM-3288).
+const vecDeleteBatch = 1000
+
+// DeleteDocs removes every vector record of the given documents — legacy
+// document vectors, chunk vectors, summary (RAG-009) and image (RAG-010)
+// vectors — in transactions of up to vecDeleteBatch documents. It is the
+// batch delete's counterpart to Delete, DeleteSummary and DeleteImage,
+// which a per-document loop would pay three commits for.
+func (vs *VectorStore) DeleteDocs(collection string, docIDs []string) error {
+	for start := 0; start < len(docIDs); start += vecDeleteBatch {
+		end := min(start+vecDeleteBatch, len(docIDs))
+		var bo binlog.BinlogOps
+		err := boltx.Update(vs.rt(), collection, bo.InTx(vs.binlog, func(tx *bolt.Tx) error {
+			b := tx.Bucket(vs.bucketName)
+			if b == nil {
+				return nil
+			}
+			for _, docID := range docIDs[start:end] {
+				if err := deleteVectorDocInTx(b, &bo, collection, docID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		err = bo.Settle(vs.binlog, err)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteVectorDocInTx removes one document's records from the vectors bucket
+// inside tx: the legacy key, the summary and image keys, and every chunk key
+// under the docID# prefix. Chunk keys are collected before deleting — bbolt
+// does not support deleting under the cursor that is iterating them.
+func deleteVectorDocInTx(b *bolt.Bucket, bo *binlog.BinlogOps, collection, docID string) error {
+	for _, key := range [][]byte{
+		buildVecKey(collection, docID),
+		SummaryKey(collection, docID),
+		ImageKey(collection, docID),
+	} {
+		if b.Get(key) == nil {
+			continue
+		}
+		if err := b.Delete(key); err != nil {
+			return err
+		}
+		bo.Delete("vectors", key)
+	}
+
+	prefix := []byte("vec|" + collection + "|" + docID + "#")
+	c := b.Cursor()
+	var keys [][]byte
+	for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+		keys = append(keys, bytes.Clone(k))
+	}
+	for _, k := range keys {
+		if err := b.Delete(k); err != nil {
+			return err
+		}
+		bo.Delete("vectors", k)
+	}
+	return nil
+}
+
 // LoadCollection loads all embedding records for a collection.
 // Returns records keyed by their full suffix (docID or docID#N).
 // Supports both v1 (float32) and v2 (quantized) storage formats.

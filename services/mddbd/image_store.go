@@ -86,6 +86,32 @@ func (s *Server) deleteImageBytes(collection, docID string) {
 	})
 }
 
+// deleteImageBytesBatch removes a batch's image bytes in one transaction —
+// deleteImageBytes' counterpart for the batch delete path, which would
+// otherwise pay a commit per document (MEM-3288).
+func (s *Server) deleteImageBytesBatch(collection string, docIDs []string) {
+	if len(docIDs) == 0 {
+		return
+	}
+	_ = s.updateLogged(collection, func(tx *bolt.Tx, bo *binlog.BinlogOps) error {
+		b := tx.Bucket(bucketImages)
+		if b == nil {
+			return nil
+		}
+		for _, docID := range docIDs {
+			key := imageBytesKey(collection, docID)
+			if b.Get(key) == nil {
+				continue
+			}
+			bo.Delete(string(bucketImages), key)
+			if err := b.Delete(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // deleteCollectionImageBytes removes a collection's image bytes inside the
 // collection delete's transaction, recording each deletion for followers.
 func deleteCollectionImageBytes(tx *bolt.Tx, collection string, bo *binlog.BinlogOps) error {

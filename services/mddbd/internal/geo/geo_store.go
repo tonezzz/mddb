@@ -79,6 +79,42 @@ func (gs *GeoStore) Delete(collection, docID string) error {
 	})
 }
 
+// geoDeleteBatch bounds a write transaction in DeleteDocs: a batch delete
+// removes hundreds of documents, and one transaction per document paid an
+// fsync each (MEM-3288).
+const geoDeleteBatch = 1000
+
+// DeleteDocs removes many documents' geo points in transactions of up to
+// geoDeleteBatch — the batch delete's counterpart to Delete.
+func (gs *GeoStore) DeleteDocs(collection string, docIDs []string) error {
+	for start := 0; start < len(docIDs); start += geoDeleteBatch {
+		end := min(start+geoDeleteBatch, len(docIDs))
+		var bo binlog.BinlogOps
+		err := boltx.Update(gs.rt(), collection, bo.InTx(gs.binlog, func(tx *bolt.Tx) error {
+			b := tx.Bucket(geoBucketName)
+			if b == nil {
+				return nil
+			}
+			for _, docID := range docIDs[start:end] {
+				key := buildGeoKey(collection, docID)
+				if b.Get(key) == nil {
+					continue
+				}
+				bo.Delete("geo", key)
+				if err := b.Delete(key); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		err = bo.Settle(gs.binlog, err)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DeleteCollection drops all geo points for a collection. Called from the
 // regular /v1/delete-collection path alongside the FTS/vector cleanup.
 func (gs *GeoStore) DeleteCollection(collection string) error {

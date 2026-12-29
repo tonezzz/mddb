@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"mddb/internal/binlog"
@@ -38,7 +39,15 @@ type DeletedDoc struct {
 	DocID   string
 	Found   bool
 	OldMeta map[string][]string
-	Error   error
+	// OldDoc is the stored document, kept only when delete triggers are
+	// enabled — they evaluate against its content (MEM-3288: retaining every
+	// document of a large batch would hold the whole batch in memory for a
+	// feature that is off by default).
+	OldDoc *storage.Doc
+	Error  error
+	// deleted marks the documents commitDelete's transaction actually
+	// removed; afterBatchDelete cleans up only those.
+	deleted bool
 }
 
 // ProcessBatchDelete processes multiple document deletions in parallel
@@ -110,12 +119,15 @@ func (bd *BatchDeleter) lookupDocument(collection string, deleteDoc *proto.Delet
 	err := bd.server.DBViewC(collection, func(tx *bolt.Tx) error {
 		bDocs := tx.Bucket(bd.server.BucketNames.Docs)
 		if v := bDocs.Get(storage.DocKey(collection, docID)); v != nil {
-			existingDoc, err := unmarshalDoc(v)
+			existingDoc, err := loadDoc(v)
 			if err != nil {
 				return err
 			}
 			result.Found = true
 			result.OldMeta = existingDoc.Meta
+			if bd.server.AutomationManager != nil && env("MDDB_TRIGGERS", "false") == "true" {
+				result.OldDoc = existingDoc
+			}
 		}
 		return nil
 	})
@@ -190,6 +202,7 @@ func (bd *BatchDeleter) commitDelete(collection string, deleted []*DeletedDoc) *
 			cacheKey := cache.BuildCacheKey(collection, d.Key, d.Lang)
 			bd.server.Cache.Delete(cacheKey)
 
+			d.deleted = true
 			resp.Deleted++
 		}
 
@@ -204,7 +217,87 @@ func (bd *BatchDeleter) commitDelete(collection string, deleted []*DeletedDoc) *
 		// Once per batch rather than per document: the generation counter
 		// makes one bump enough for the whole collection (GO-031).
 		bd.server.invalidateSearchCache(collection)
+		bd.afterBatchDelete(collection, deleted)
 	}
 
 	return resp
+}
+
+// afterBatchDelete runs the clean-up a committed batch delete owes each
+// document — what deleteDocumentIf's dropDocumentVectors and afterDelete do
+// per document, with the bolt-backed stores batched: one transaction per
+// thousand documents instead of one per document. That per-document commit
+// loop was the delete collapse on the ops bank (MEM-3288): every transport
+// that took this path — gRPC and MCP already did — orphaned the full-text,
+// TTL, geo and vector entries the single-document delete removes.
+func (bd *BatchDeleter) afterBatchDelete(collection string, deleted []*DeletedDoc) {
+	s := bd.server
+	docIDs := make([]string, 0, len(deleted))
+	for _, d := range deleted {
+		if d.deleted {
+			docIDs = append(docIDs, d.DocID)
+		}
+	}
+	if len(docIDs) == 0 {
+		return
+	}
+
+	// Vectors first, as deleteDocumentIf orders them before afterDelete.
+	s.dropBatchVectors(collection, docIDs)
+
+	if s.TTLManager != nil {
+		if err := s.TTLManager.RemoveDocs(collection, docIDs); err != nil {
+			slog.Warn("batch TTL cleanup failed", "collection", collection, "err", err)
+		}
+	}
+	// Automation triggers before FTS cleanup so docs are still searchable,
+	// the order afterDelete keeps.
+	if s.AutomationManager != nil && env("MDDB_TRIGGERS", "false") == "true" {
+		for _, d := range deleted {
+			if !d.deleted || d.OldDoc == nil {
+				continue
+			}
+			doc := *d.OldDoc
+			go s.AutomationManager.EvaluateTriggers(collection, doc, "delete")
+		}
+	}
+	for _, d := range deleted {
+		if !d.deleted {
+			continue
+		}
+		// Payloads leave the backend after the commit, as in
+		// deleteCollection: best effort, logged rather than reported.
+		if err := s.deleteDocPayload(collection, d.DocID); err != nil {
+			slog.Warn("deleting a document body from the collection's backend failed",
+				"collection", collection, "docID", d.DocID, "err", err)
+		}
+		s.invalidateDocReadCaches(collection, d.Key, d.Lang)
+	}
+	if s.FTSIndex != nil {
+		if err := s.FTSIndex.RemoveDocs(collection, docIDs); err != nil {
+			slog.Warn("batch full-text cleanup failed", "collection", collection, "err", err)
+		}
+	}
+	if s.GeoStore != nil {
+		if err := s.GeoStore.DeleteDocs(collection, docIDs); err != nil {
+			slog.Warn("batch geo cleanup failed", "collection", collection, "err", err)
+		}
+	}
+	for _, d := range deleted {
+		if !d.deleted {
+			continue
+		}
+		if s.GeoIndex != nil {
+			s.GeoIndex.Remove(collection, d.DocID)
+		}
+		if s.GeoHashIndex != nil {
+			s.GeoHashIndex.Remove(collection, d.DocID)
+		}
+		if s.WebhookManager != nil {
+			s.WebhookManager.Fire("doc.deleted", collection, d.Key, d.Lang, nil)
+		}
+		if s.SSEHub != nil {
+			s.SSEHub.BroadcastWithAuth("doc.deleted", collection, d.Key, d.Lang, s.AuthManager)
+		}
+	}
 }

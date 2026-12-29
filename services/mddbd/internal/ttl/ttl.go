@@ -104,21 +104,53 @@ func (t *TTLManager) Set(collection, docID string, expiresAt int64) error {
 func (t *TTLManager) Remove(collection, docID string) error {
 	var bo binlog.BinlogOps
 	err := boltx.Update(t.rt(), collection, bo.InTx(t.binlog, func(tx *bolt.Tx) error {
-		bTTL := tx.Bucket(bucketTTL)
-		bRev := tx.Bucket(bucketTTLRev)
-
-		revKey := ttlRevKey(collection, docID)
-		if old := bRev.Get(revKey); old != nil {
-			oldExpiry := int64(binary.BigEndian.Uint64(old)) // #nosec G115 -- TTL timestamp within int64 range
-			oldKey := ttlKey(oldExpiry, collection, docID)
-			_ = bTTL.Delete(oldKey)
-			bo.Delete("ttl", oldKey)
-		}
-		bo.Delete("ttlrev", revKey)
-		return bRev.Delete(revKey)
+		return t.removeInTx(tx, &bo, collection, docID)
 	}))
 	err = bo.Settle(t.binlog, err)
 	return err
+}
+
+// removeInTx deletes one document's TTL entries inside tx.
+func (t *TTLManager) removeInTx(tx *bolt.Tx, bo *binlog.BinlogOps, collection, docID string) error {
+	bTTL := tx.Bucket(bucketTTL)
+	bRev := tx.Bucket(bucketTTLRev)
+
+	revKey := ttlRevKey(collection, docID)
+	if old := bRev.Get(revKey); old != nil {
+		oldExpiry := int64(binary.BigEndian.Uint64(old)) // #nosec G115 -- TTL timestamp within int64 range
+		oldKey := ttlKey(oldExpiry, collection, docID)
+		_ = bTTL.Delete(oldKey)
+		bo.Delete("ttl", oldKey)
+	}
+	bo.Delete("ttlrev", revKey)
+	return bRev.Delete(revKey)
+}
+
+// ttlRemoveBatch bounds a write transaction in RemoveDocs: a batch delete
+// removes hundreds of documents, and one transaction per document paid an
+// fsync each (MEM-3288).
+const ttlRemoveBatch = 1000
+
+// RemoveDocs removes TTL entries for many documents in transactions of up
+// to ttlRemoveBatch — the batch delete's counterpart to Remove.
+func (t *TTLManager) RemoveDocs(collection string, docIDs []string) error {
+	for start := 0; start < len(docIDs); start += ttlRemoveBatch {
+		end := min(start+ttlRemoveBatch, len(docIDs))
+		var bo binlog.BinlogOps
+		err := boltx.Update(t.rt(), collection, bo.InTx(t.binlog, func(tx *bolt.Tx) error {
+			for _, docID := range docIDs[start:end] {
+				if err := t.removeInTx(tx, &bo, collection, docID); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		err = bo.Settle(t.binlog, err)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StartCleanup runs a background goroutine that reaps expired documents.
